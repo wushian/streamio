@@ -56,12 +56,22 @@ impl Config {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!("streamio-gateway {}", streamio_types::VERSION);
         return Ok(());
     }
+    #[cfg(windows)]
+    if streamio_types::service_config::load(streamio_types::service_config::Service::Gateway)? {
+        Config::from_env()?;
+        println!("Gateway configuration OK");
+        return Ok(());
+    }
+    run()
+}
+
+#[tokio::main]
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

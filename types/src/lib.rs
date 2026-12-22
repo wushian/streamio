@@ -1,4 +1,6 @@
 pub mod vdi;
+#[cfg(all(windows, feature = "control"))]
+pub mod service_config;
 
 /// CI sets this for every binary in a release. Local builds use the crate version.
 pub const VERSION: &str = match option_env!("STREAMIO_VERSION") {

@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$')][string]$Version,
     [Parameter(Mandatory)][string]$GstRoot,
     [string]$ReleaseDir = 'target/release',
-    [string]$OutputDir = 'dist'
+    [string]$OutputDir = 'dist',
+    [string]$NssmPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -20,6 +21,24 @@ foreach ($program in $programs) {
 foreach ($file in 'README.md','LICENSE','COPYING') {
     Copy-Item -LiteralPath $file -Destination $stage
 }
+# Ship the tools at the archive root. Never copy a live configuration or log.
+$deploy = @(
+    'install-service.cmd', 'uninstall-service.cmd', 'service-config.cmd', 'service-control.cmd',
+    'run-console.cmd', 'add-firewall-rule.cmd', 'remove-firewall-rule.cmd',
+    'streamio-service.ps1', 'get-nssm.cmd', 'get-nssm.ps1', 'gateway.env.example', 'manager.env.example'
+)
+foreach ($file in $deploy) {
+    $source = Join-Path 'deploy/windows' $file
+    if ($file.EndsWith('.env.example')) {
+        foreach ($line in Get-Content -LiteralPath $source) {
+            if ($line -notmatch '^(#.*|[A-Z_]+=|WINDOWS_USERS=\[\]|REDIS_URL=redis://127\.0\.0\.1/|[A-Z_]+=http://127\.0\.0\.1:(8080|9100)(/auth/callback)?)?$') {
+                throw "Site configuration detected in $file"
+            }
+        }
+    }
+    Copy-Item -LiteralPath $source -Destination $stage
+}
+& ./deploy/windows/get-nssm.ps1 -Directory $stage -Source $NssmPath
 Get-ChildItem -LiteralPath (Join-Path $GstRoot 'bin') -Filter '*.dll' -File |
     Copy-Item -Destination $stage
 # Keep the scanner beside its DLLs. setup_bundled_gstreamer selects this path on Windows.
@@ -45,6 +64,7 @@ $zip = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
     $entries = $zip.Entries.FullName -replace '\\','/'
     $expected = @('LICENSE','COPYING','README.md','gst-plugin-scanner.exe','gstreamer-1.0-0.dll')
+    $expected += $deploy + 'nssm.exe'
     $expected += $programs | ForEach-Object { "$_.exe" }
     $expected += $required | ForEach-Object { "lib/gstreamer-1.0/gst$_.dll" }
     foreach ($path in $expected) {
@@ -72,6 +92,7 @@ try {
         Write-Host $reported
     }
 } finally { $env:PATH = $oldPath }
+& "$PSScriptRoot/test-windows-deploy.ps1" -Directory $check -Version $Version
 
 $destination = Join-Path $OutputDir $name
 Copy-Item -LiteralPath $archive -Destination $destination -Force

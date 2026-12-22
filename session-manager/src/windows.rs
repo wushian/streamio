@@ -78,9 +78,12 @@ struct Manager {
     desktops: Mutex<HashMap<String, Desktop>>,
 }
 
+pub fn configured_users() -> Result<HashMap<String, String>> {
+    mappings(&std::env::var("WINDOWS_USERS").context("WINDOWS_USERS required")?)
+}
+
 pub fn router() -> Result<Router> {
-    let users = mappings(&std::env::var("WINDOWS_USERS").context("WINDOWS_USERS required")?)?;
-    Ok(routes(users))
+    Ok(routes(configured_users()?))
 }
 
 fn routes(users: HashMap<String, String>) -> Router {

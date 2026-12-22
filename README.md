@@ -45,6 +45,49 @@ Linux x86-64 and macOS arm64 tarballs contain the standalone streaming backend. 
 5. Set a stable UUID in `HOST_ID`, the gateway base URL in `GATEWAY_URL` and the manager base URL in `SESSION_MANAGER_URL` for registration. Restrict manager port 9100 and backend ports 9001–9999 to the gateway. Use an encrypted private network or TLS termination for all internal HTTP and WebSocket hops. Signed requests do not encrypt traffic. With HTTPS manager URLs, provide WSS termination on the backend ports as well.
 6. Sign in to Windows and keep the assigned desktop active and unlocked. In the gateway admin panel assign the user to the host. Connect through `/portal`. HTTP 403 indicates an unassigned or unmapped identity. HTTP 409 indicates no unique eligible active desktop or a session conflict.
 
+### Windows services and foreground diagnostics
+
+Use the Windows ZIP containing `nssm.exe` and the deployment scripts (added after v0.1.0). Verify its checksum, then extract the entire archive to a dedicated administrator-owned directory such as `%ProgramFiles%\Streamio`. Standard users need read and execute access to the runtime. Only administrators and SYSTEM should be able to change the installation. Keep the NSSM executable, scripts, executables and `lib` together. The included NSSM 2.24 win64 works offline. `get-nssm.cmd` verifies the existing binary or downloads the pinned official archive if the binary is absent.
+
+Run the following in an elevated Command Prompt in the extracted folder. Use only the relevant role on each host. The default role is `gateway`. Install the manager on the host with the interactive Windows logons.
+
+```bat
+service-control.cmd init gateway
+service-control.cmd init manager
+```
+
+Edit the generated `%ProgramData%\Streamio\gateway\service.env` and `%ProgramData%\Streamio\manager\service.env` in an elevated editor. Repeating `init` preserves existing site files and the manager's host UUID. Use UTF-8, one literal `KEY=value` per line, without shell quoting. Lines beginning with `#` are comments. Keep `WINDOWS_USERS` on a single line. Both services need the same `VDI_SECRET`. The gateway also needs a different `JWT_SECRET`, PostgreSQL, Redis and OIDC settings. Set the real browser origin and callback URL. For separate hosts, replace the loopback URLs with reachable addresses on your protected network. The installer passes only paths and ports to NSSM. Direct launches without `STREAMIO_CONFIG_FILE` still use environment variables.
+
+```bat
+service-control.cmd check gateway
+service-control.cmd check manager
+install-service.cmd gateway
+install-service.cmd manager
+service-control.cmd status manager
+service-control.cmd logs gateway
+```
+
+`check` validates local settings without connecting to external services. Installation uses delayed automatic startup, restarts failed processes with backoff, and rotates stdout and stderr under the role's `logs` directory. The gateway uses the [Windows virtual service account](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-changeserviceconfigw) `NT SERVICE\StreamioGateway`. The manager runs as LocalSystem. Only the manager launches per-user desktop processes. An installation is healthy when the expected child process owns its port and the gateway returns 200 at `/healthz` or the manager rejects an unauthenticated request to `/api/sessions` with 401.
+
+Reinstalling stops and recreates that role's service. If the port is busy, the service stays installed and stopped. Free the port and use `service-control.cmd start manager` or change the port in `service-config.cmd`, adjust your URLs, reinstall and reapply any firewall rule. To move an installation, run `uninstall-service.cmd manager` or `uninstall-service.cmd gateway` from the old folder first. Uninstall removes only that service and its named firewall rules. Settings and logs remain. Preserve local changes to `service-config.cmd` across upgrades. Never put secrets in that script.
+
+#### Foreground mode
+
+Stop the corresponding service first. Run `run-console.cmd gateway` or `run-console.cmd manager` from an account with read access to the private file. This uses the same working directory, port and configuration under the current account. The manager needs LocalSystem privileges to attach to a Windows logon. Use Ctrl+C to finish, then start the service again. Use `service-control.cmd restart gateway` after editing gateway secrets. Set `RUN_CONSOLE_NO_PAUSE=1` for unattended use and `STREAMIO_NO_PAUSE=1` to suppress pauses on other command errors.
+
+On a trusted development PC without an installed manager, `run-console.cmd local` explicitly opts into unauthenticated loopback-only streaming at `http://127.0.0.1:8123/`. Never use this mode on a shared host. It cannot be installed as a service.
+
+#### Inbound Windows firewall rules
+
+Installing a service does not open ports. Skip the manager rule when the gateway is on the same host. For separate hosts, replace the documentation addresses below with your client subnet and the **single gateway IPv4 address**. Run each command on the host receiving that traffic.
+
+```bat
+add-firewall-rule.cmd 8080 192.0.2.0/24
+add-firewall-rule.cmd manager 192.0.2.5 9100
+```
+
+The gateway defaults to `GATEWAY_PORT=8080` and `LocalSubnet`. It refuses ports reserved for management and streaming. The manager defaults to `SESSION_MANAGER_PORT=9100` and also allows the specified gateway to reach `streamio.exe` on TCP 9001–9999. These [inbound rules](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-advfirewall) apply on Domain and Private profiles. Rerunning replaces the named rules. Remove them with `remove-firewall-rule.cmd gateway` or `remove-firewall-rule.cmd manager`. These rules cover HTTP and WebSocket traffic. WebRTC media connectivity and any TURN requirements depend on the network.
+
 ### Upgrade and verification
 
 Upgrade gateway, manager and backends together. Stop legacy backends, scheduled tasks and input helpers first. Retire the old shared credentials and rotate any secrets previously stored in startup scripts or environment dumps. Review existing scheduled tasks, `C:\ProgramData\Streamio\start-backend-*.bat` and `backend-diag-*.txt` under `C:\build`, `C:\Users\Public` and `C:\Windows\Temp`. This upgrade does not remove files, tasks or accounts. Reconnect from the portal after upgrading.

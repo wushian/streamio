@@ -292,6 +292,23 @@ fn main() {
         println!("streamio-session-manager {}", streamio_types::VERSION);
         return;
     }
+    // Validate the mapping before taking the instance mutex or binding any port.
+    #[cfg(windows)]
+    match streamio_types::service_config::load(streamio_types::service_config::Service::Manager) {
+        Ok(true) => {
+            if let Err(e) = windows::configured_users() {
+                eprintln!("Invalid Windows configuration: {e}");
+                std::process::exit(1);
+            }
+            println!("Session manager configuration OK");
+            return;
+        }
+        Err(e) => {
+            eprintln!("Invalid service configuration: {e}");
+            std::process::exit(1);
+        }
+        Ok(false) => {}
+    }
     // ── Windows: service entry with mutex guard and file logging ──
     #[cfg(windows)]
     {
