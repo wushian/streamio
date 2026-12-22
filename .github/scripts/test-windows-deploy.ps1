@@ -17,6 +17,7 @@ function Test-Batch([string]$Command, [int]$Code, [string]$Pattern) {
     if ($LASTEXITCODE -ne $Code -or $output -notmatch $Pattern) {
         throw "$Command expected $Code and $Pattern, received $LASTEXITCODE $output"
     }
+    $global:LASTEXITCODE = 0
     Write-Host "PASS $Command"
 }
 
@@ -202,3 +203,4 @@ function Get-RoleStatus { (Get-Content -LiteralPath "$root\state" -Raw).Trim() }
     $env:RUN_CONSOLE_NO_PAUSE = $oldPause
     $env:STREAMIO_NO_PAUSE = $oldBatch
 }
+$global:LASTEXITCODE = 0
