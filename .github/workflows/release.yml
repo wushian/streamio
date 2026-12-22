@@ -127,7 +127,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           test "$(uname -m)" = arm64
-          brew install gstreamer libnice pkgconf
+          # Homebrew ships the ICE elements separately from the libnice library.
+          brew install gstreamer libnice-gstreamer pkgconf
+          gst-inspect-1.0 nicesrc >/dev/null
+          gst-inspect-1.0 nicesink >/dev/null
       - name: Build standalone desktop
         run: |
           bash bundle.sh

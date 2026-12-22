@@ -164,7 +164,7 @@ Note: Distributing with the bundled x264 software encoder triggers GPL-2.0 oblig
 
 **Shared (`streamio-types`)**: `serde`, `uuid`
 
-For development (backend only): `brew install gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly pkgconf` (macOS).
+For backend development on macOS, run `brew install gstreamer libnice-gstreamer pkgconf`.
 
 ## Known Issues / Active Work
 

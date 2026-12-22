@@ -98,7 +98,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 **macOS:**
 ```bash
-brew install gstreamer libnice pkgconf
+brew install gstreamer libnice-gstreamer pkgconf
 ```
 
 **Ubuntu/Debian:**
