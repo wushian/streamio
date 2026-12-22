@@ -58,6 +58,10 @@ impl Config {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("streamio-gateway {}", streamio_types::VERSION);
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -66,6 +70,8 @@ async fn main() -> Result<()> {
         .init();
 
     let config = Arc::new(Config::from_env()?);
+    anyhow::ensure!(config.jwt_secret.trim().len() >= 32 && config.jwt_secret != streamio_types::vdi::control::secret(),
+        "JWT_SECRET must be at least 32 bytes and different from VDI_SECRET");
 
     // PostgreSQL connection pool
     let db = PgPoolOptions::new()
@@ -138,7 +144,15 @@ async fn main() -> Result<()> {
     tokio::spawn(registry::health_poll_task(registry, db.clone()));
     tokio::spawn(hosts::host_health_poll_task(db));
 
-    let app = Router::new()
+    // A legacy shared pool cannot guarantee per-user logon isolation.
+    let mut app = Router::new();
+    if std::env::var("STREAMIO_LEGACY_POOL").as_deref() == Ok("1") {
+        app = app.route("/stream", get(proxy::stream_handler))
+            .route("/ws", get(proxy::ws_handler))
+            .route("/internal/register", post(registry::register_handler)
+                .layer(axum::middleware::from_fn(streamio_types::vdi::control::authorize)));
+    }
+    let app = app
         // ── Public: auth ──
         .route("/auth/login", get(auth::login_handler))
         .route("/auth/callback", get(auth::callback_handler))
@@ -158,8 +172,6 @@ async fn main() -> Result<()> {
 
         // ── Main entry + legacy stream ──
         .route("/", get(proxy::index_handler))
-        .route("/stream", get(proxy::stream_handler))
-        .route("/ws", get(proxy::ws_handler))
 
         // ── Admin UI ──
         .route("/admin", get(admin::admin_ui_handler))
@@ -189,9 +201,8 @@ async fn main() -> Result<()> {
         .route("/admin/api/sessions/:id", delete(admin::disconnect_session))
 
         // ── Internal: agent registration ──
-        .route("/internal/register", post(registry::register_handler))
-        .route("/internal/hosts/register", post(hosts::register_host))
-        .route("/internal/hosts/:id/heartbeat", post(hosts::host_heartbeat))
+        .route("/internal/hosts/register", post(hosts::register_host).layer(axum::middleware::from_fn(streamio_types::vdi::control::authorize)))
+        .route("/internal/hosts/:id/heartbeat", post(hosts::host_heartbeat).layer(axum::middleware::from_fn(streamio_types::vdi::control::authorize)))
 
         .layer(TraceLayer::new_for_http())
         .with_state(state);

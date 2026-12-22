@@ -1,7 +1,7 @@
 use crate::{session::COOKIE_NAME, AppState};
 use axum::{
     async_trait,
-    extract::{FromRequestParts, State},
+    extract::FromRequestParts,
     http::{request::Parts, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -31,6 +31,9 @@ impl FromRequestParts<AppState> for RequireSession {
             .verify(&token)
             .map_err(|_| Redirect::to("/auth/login").into_response())?;
 
+        if !crate::session::active(state.redis.clone(), &claims).await {
+            return Err(Redirect::to("/auth/login").into_response());
+        }
         Ok(RequireSession(claims))
     }
 }

@@ -27,6 +27,14 @@ mod desktop_detect {
         ) -> BOOL;
     }
 
+    pub fn on_default_desktop() -> bool {
+        let handle = unsafe { OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP) };
+        if handle.is_null() { return false; }
+        let name = desktop_name(handle);
+        unsafe { CloseDesktop(handle); }
+        name.eq_ignore_ascii_case("Default")
+    }
+
     pub fn desktop_name(hdesk: HDESK) -> String {
         if hdesk.is_null() {
             return "<null>".to_string();
@@ -121,14 +129,17 @@ impl ScreenStreamer {
         rtpcaps_src.link(&webrtc_video_sink)?;
 
         // Add audio pipeline if enabled
-        if std::env::var("ENABLE_AUDIO").unwrap_or_default() == "1" {
+        let managed_windows = cfg!(windows) && std::env::var_os("SESSION_ID").is_some();
+        if !managed_windows && std::env::var("ENABLE_AUDIO").unwrap_or_default() == "1" {
             if let Err(e) = Self::add_audio_pipeline(&pipeline, &webrtcbin) {
                 tracing::warn!("Audio capture not available: {}", e);
             }
         }
 
         // Set up handler for incoming audio from browser (mic)
-        Self::setup_incoming_audio(&pipeline, &webrtcbin);
+        if !managed_windows {
+            Self::setup_incoming_audio(&pipeline, &webrtcbin);
+        }
 
         // Set up WebRTC callbacks
         let tx = outgoing_tx.clone();
@@ -228,6 +239,9 @@ impl ScreenStreamer {
 
     #[cfg(target_os = "windows")]
     fn create_windows_capture(_fps: u32, display_override: Option<i32>) -> Result<gst::Element> {
+        if std::env::var_os("SESSION_ID").is_some() && !desktop_detect::on_default_desktop() {
+            anyhow::bail!("Managed capture requires the user's default desktop");
+        }
         let monitor_index: i32 = display_override.unwrap_or_else(|| {
             std::env::var("DISPLAY_INDEX")
                 .ok()
@@ -258,6 +272,10 @@ impl ScreenStreamer {
         {
             tracing::info!("Using DXGI Desktop Duplication capture on monitor {}", monitor_index);
             return Ok(src);
+        }
+
+        if std::env::var_os("SESSION_ID").is_some() {
+            anyhow::bail!("No capture source for the assigned Windows display");
         }
 
         // Last resort: GDI-based capture
@@ -560,7 +578,13 @@ impl ScreenStreamer {
         if !hdesk.is_null() { unsafe { CloseDesktop(hdesk); } }
         tracing::info!("Desktop switch detector active, initial: {:?}", initial_desktop);
 
+        let managed = std::env::var_os("SESSION_ID").is_some();
         loop {
+            if tx.is_closed() { return; }
+            if managed && !on_default_desktop() {
+                let _ = tx.send("Interactive desktop unavailable".into());
+                return;
+            }
             let timeout = gst::ClockTime::from_mseconds(500);
             match bus.timed_pop(Some(timeout)) {
                 Some(msg) => match msg.view() {

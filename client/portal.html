@@ -299,7 +299,7 @@
   function openStream(hostId) {
     const vdi = vdiList.find(v => v.host_id === hostId);
     if (!vdi || !vdi.session) return;
-    window.open(vdi.session.stream_url, '_blank');
+    return connectHost(hostId);
   }
 
   /* ---- Disconnect a session ---- */

@@ -33,7 +33,8 @@ services:
     environment:
       DATABASE_URL: postgres://streamio:streamio@postgres/streamio
       REDIS_URL: redis://redis/
-      JWT_SECRET: "${JWT_SECRET:-change-me-in-production}"
+      JWT_SECRET: "${JWT_SECRET:?set an independent JWT_SECRET}"
+      VDI_SECRET: "${VDI_SECRET:?set a separate VDI_SECRET}"
       # OIDC provider (Entra ID, Google, Okta, etc.)
       OIDC_ISSUER_URL: "${OIDC_ISSUER_URL}"
       OIDC_CLIENT_ID: "${OIDC_CLIENT_ID}"

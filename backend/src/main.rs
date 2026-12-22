@@ -36,11 +36,18 @@ fn setup_bundled_gstreamer() {
 
     std::env::set_var("GST_PLUGIN_PATH", &plugin_dir);
     std::env::set_var("GST_PLUGIN_SYSTEM_PATH", "");
-    std::env::set_var("GST_REGISTRY", exe_dir.join("gst-registry.bin"));
+    // A managed installation is shared and read-only. Let GStreamer use the
+    // current user's registry cache instead of sharing plugin data across logons.
+    if std::env::var_os("SESSION_ID").is_none() {
+        std::env::set_var("GST_REGISTRY", exe_dir.join("gst-registry.bin"));
+    }
     std::env::set_var("GST_REGISTRY_REUSE_PLUGIN_SCANNER", "no");
 
-    let scanner_name = if cfg!(windows) { "gst-plugin-scanner.exe" } else { "gst-plugin-scanner" };
-    let scanner = exe_dir.join("libexec").join(scanner_name);
+    let scanner = if cfg!(windows) {
+        exe_dir.join("gst-plugin-scanner.exe")
+    } else {
+        exe_dir.join("libexec/gst-plugin-scanner")
+    };
     if scanner.exists() {
         std::env::set_var("GST_PLUGIN_SCANNER", &scanner);
     }
@@ -56,27 +63,10 @@ fn setup_bundled_gstreamer() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Early diagnostic: dump environment to a file so we can debug headless launches
-    {
-        let pid = std::process::id();
-        let diag_path = format!(r"C:\build\backend-diag-{}.txt", pid);
-        let mut diag = String::new();
-        diag.push_str(&format!("PID: {}\n", pid));
-        diag.push_str(&format!("EXE: {:?}\n", std::env::current_exe()));
-        diag.push_str(&format!("CWD: {:?}\n", std::env::current_dir()));
-        for (k, v) in std::env::vars() {
-            diag.push_str(&format!("{}={}\n", k, v));
-        }
-        // Try multiple locations
-        if std::fs::write(&diag_path, &diag).is_err() {
-            let alt = format!(r"C:\Users\Public\backend-diag-{}.txt", pid);
-            if std::fs::write(&alt, &diag).is_err() {
-                let temp = format!(r"C:\Windows\Temp\backend-diag-{}.txt", pid);
-                let _ = std::fs::write(&temp, &diag);
-            }
-        }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("streamio {}", streamio_types::VERSION);
+        return Ok(());
     }
-
     // Write panics to a file when running headless (launched by session manager)
     if let Ok(log_path) = std::env::var("STREAMIO_LOG_FILE") {
         let panic_path = log_path.clone();
@@ -136,17 +126,13 @@ async fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(DEFAULT_FPS);
 
-    tracing::info!("Streamio v{}", env!("CARGO_PKG_VERSION"));
+    tracing::info!("Streamio v{}", streamio_types::VERSION);
     tracing::info!("Capturing screen at {} fps", fps);
     tracing::info!("Open http://localhost:{} to view", port);
 
     // Start server
     let token_secret = std::env::var("BACKEND_TOKEN_SECRET").unwrap_or_default();
-    let enable_audio = std::env::var("ENABLE_AUDIO")
-        .map(|s| s == "0" || s.eq_ignore_ascii_case("false"))
-        .map(|disabled| !disabled)
-        .unwrap_or(true); // Audio ON by default
-    screen_server::run(fps, port, token_secret, enable_audio).await?;
+    screen_server::run(fps, port, token_secret).await?;
 
     Ok(())
 }

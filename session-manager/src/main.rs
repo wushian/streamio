@@ -1,60 +1,64 @@
-//! Streamio Session Manager
-//!
-//! Cross-platform service that orchestrates multi-session VDI:
-//! - Virtual display lifecycle (IddCx on Windows, Xvfb on Linux, CoreGraphics on macOS)
-//! - Per-user OS accounts
-//! - Backend process launcher
-//! - Input routing (named pipes on Windows, Unix sockets on Linux/macOS)
-//! - REST API for gateway integration
-
+//! Windows attaches only to independently logged-on users. Unix uses display servers.
+#[cfg(unix)]
 mod accounts;
+#[cfg(unix)]
 mod api;
+#[cfg(unix)]
 mod display;
+#[cfg(unix)]
 mod input_router;
+#[cfg(unix)]
 mod launcher;
-mod window_mgr;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_process;
 
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::sync::Arc;
+use streamio_types::vdi::control;
+#[cfg(unix)]
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+#[cfg(unix)]
+use tracing::error;
+use tracing::{info, warn};
 
 /// Platform-specific state directory for persisting session data.
+#[cfg(unix)]
 fn state_dir() -> &'static str {
-    #[cfg(windows)]
-    { r"C:\ProgramData\Streamio" }
-    #[cfg(target_os = "linux")]
-    { "/var/lib/streamio" }
-    #[cfg(target_os = "macos")]
-    { "/var/lib/streamio" }
+    "/var/lib/streamio"
 }
 
 /// Platform-specific log directory.
+#[cfg(unix)]
 fn log_dir() -> &'static str {
-    #[cfg(windows)]
-    { r"C:\build" }
-    #[cfg(not(windows))]
-    { "/var/log/streamio" }
+    "/var/log/streamio"
 }
 
 /// Default backend executable path.
 fn default_backend_path() -> &'static str {
     #[cfg(windows)]
-    { r"C:\Program Files\Streamio\streamio.exe" }
+    {
+        r"C:\Program Files\Streamio\streamio.exe"
+    }
     #[cfg(not(windows))]
-    { "/usr/local/bin/streamio" }
+    {
+        "/usr/local/bin/streamio"
+    }
 }
 
 /// Default display-ctl executable path.
+#[cfg(unix)]
 fn default_display_ctl_path() -> &'static str {
-    #[cfg(windows)]
-    { r"C:\Program Files\Streamio\display-ctl.exe" }
-    #[cfg(not(windows))]
-    { "/usr/local/bin/display-ctl" }
+    "/usr/local/bin/display-ctl"
 }
 
 /// A user's active VDI session.
+#[cfg(unix)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserSession {
     pub session_id: String,
@@ -70,6 +74,7 @@ pub struct UserSession {
 }
 
 /// Shared state across all modules.
+#[cfg(unix)]
 pub struct SessionManagerState {
     pub sessions: RwLock<HashMap<String, UserSession>>,
     pub next_port: RwLock<u16>,
@@ -77,12 +82,13 @@ pub struct SessionManagerState {
     pub display_ctl_path: String,
     /// Path to backend executable
     pub backend_path: String,
-    /// JWT secret shared with gateway and backends
+    /// Service key used to derive each backend key
     pub token_secret: String,
     /// Gateway URL for backend self-registration
     pub gateway_url: String,
 }
 
+#[cfg(unix)]
 impl SessionManagerState {
     fn new() -> Self {
         Self {
@@ -92,7 +98,7 @@ impl SessionManagerState {
                 .unwrap_or_else(|_| default_display_ctl_path().to_string()),
             backend_path: std::env::var("BACKEND_PATH")
                 .unwrap_or_else(|_| default_backend_path().to_string()),
-            token_secret: std::env::var("BACKEND_TOKEN_SECRET").unwrap_or_default(),
+            token_secret: control::secret(),
             gateway_url: std::env::var("GATEWAY_URL").unwrap_or_default(),
         }
     }
@@ -125,16 +131,14 @@ impl SessionManagerState {
     pub async fn restore_state(&self) {
         let state_file = format!("{}/sessions.json", state_dir());
         match std::fs::read_to_string(&state_file) {
-            Ok(json) => {
-                match serde_json::from_str::<HashMap<String, UserSession>>(&json) {
-                    Ok(restored) => {
-                        info!("Restored {} sessions from disk", restored.len());
-                        let mut sessions = self.sessions.write().await;
-                        *sessions = restored;
-                    }
-                    Err(e) => warn!("Failed to parse session state: {}", e),
+            Ok(json) => match serde_json::from_str::<HashMap<String, UserSession>>(&json) {
+                Ok(restored) => {
+                    info!("Restored {} sessions from disk", restored.len());
+                    let mut sessions = self.sessions.write().await;
+                    *sessions = restored;
                 }
-            }
+                Err(e) => warn!("Failed to parse session state: {}", e),
+            },
             Err(_) => info!("No previous session state found"),
         }
     }
@@ -142,16 +146,22 @@ impl SessionManagerState {
 
 /// Core async entrypoint shared across all platforms.
 async fn run() {
-    let state = Arc::new(SessionManagerState::new());
+    let _ = control::secret();
+    let gateway_url = std::env::var("GATEWAY_URL").unwrap_or_default();
+    #[cfg(windows)]
+    let app = windows::router().expect("invalid Windows isolation configuration");
+    #[cfg(unix)]
+    let app = {
+        let state = Arc::new(SessionManagerState::new());
 
-    // Restore previous session metadata (won't restart backends)
-    state.restore_state().await;
+        // Restore previous session metadata (won't restart backends)
+        state.restore_state().await;
 
-    // Start input router
-    let input_state = input_router::start(state.clone()).await;
+        // Start input router
+        let input_state = input_router::start(state.clone()).await;
 
-    // Start window manager (confines windows to display regions on Windows, no-op elsewhere)
-    window_mgr::start(state.clone());
+        api::router(state, input_state)
+    };
 
     // Start REST API server
     let api_port: u16 = std::env::var("SESSION_MANAGER_PORT")
@@ -161,7 +171,7 @@ async fn run() {
 
     info!("Session manager starting on port {}", api_port);
 
-    let app = api::router(state.clone(), input_state);
+    let app = app.layer(axum::middleware::from_fn(control::authorize));
     let addr = std::net::SocketAddr::from(([0, 0, 0, 0], api_port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -169,8 +179,8 @@ async fn run() {
     info!("Session manager API listening on http://{}", addr);
 
     // Self-register with gateway (if GATEWAY_URL is set)
-    if !state.gateway_url.is_empty() {
-        let gw_url = state.gateway_url.clone();
+    if !gateway_url.is_empty() {
+        let gw_url = gateway_url;
         let port = api_port;
         tokio::spawn(async move {
             register_with_gateway(&gw_url, port).await;
@@ -212,8 +222,7 @@ async fn register_with_gateway(gateway_url: &str, port: u16) {
         format!("http://{}:{}", hostname, port)
     });
 
-    let register_url = format!("{}/internal/hosts/register", gateway_url);
-    let heartbeat_url = format!("{}/internal/hosts/{}/heartbeat", gateway_url, host_id);
+    let heartbeat_path = format!("/internal/hosts/{}/heartbeat", host_id);
 
     let body = serde_json::json!({
         "id": host_id,
@@ -230,7 +239,16 @@ async fn register_with_gateway(gateway_url: &str, port: u16) {
 
     // Registration loop — retry until successful
     loop {
-        match client.post(&register_url).json(&body).send().await {
+        match control::request(
+            &client,
+            reqwest::Method::POST,
+            gateway_url,
+            "/internal/hosts/register",
+            Some(&body),
+        )
+        .send()
+        .await
+        {
             Ok(resp) if resp.status().is_success() => {
                 info!("Registered with gateway as host {} ({})", host_id, self_url);
                 break;
@@ -242,7 +260,10 @@ async fn register_with_gateway(gateway_url: &str, port: u16) {
                 );
             }
             Err(e) => {
-                warn!("Failed to reach gateway at {}: {}, retrying in 10s", register_url, e);
+                warn!(
+                    "Failed to reach gateway at {}: {}, retrying in 10s",
+                    gateway_url, e
+                );
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -251,24 +272,29 @@ async fn register_with_gateway(gateway_url: &str, port: u16) {
     // Heartbeat loop — every 30s
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-        if let Err(e) = client.post(&heartbeat_url).send().await {
+        if let Err(e) = control::request(
+            &client,
+            reqwest::Method::POST,
+            gateway_url,
+            &heartbeat_path,
+            None::<&()>,
+        )
+        .send()
+        .await
+        {
             warn!("Gateway heartbeat failed: {}", e);
         }
     }
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        println!("streamio-session-manager {}", streamio_types::VERSION);
+        return;
+    }
     // ── Windows: service entry with mutex guard and file logging ──
     #[cfg(windows)]
     {
-        std::panic::set_hook(Box::new(|info| {
-            let msg = format!("SESSION MANAGER PANIC: {}", info);
-            let _ = std::fs::write(
-                format!("{}/session-manager-panic.log", log_dir()),
-                &msg,
-            );
-        }));
-
         // Single-instance guard via Windows named mutex
         #[link(name = "kernel32")]
         extern "system" {
@@ -280,30 +306,18 @@ fn main() {
             fn GetLastError() -> u32;
         }
         let mutex_name = b"Global\\StreamioSessionManager\0";
-        let handle =
-            unsafe { CreateMutexA(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
+        let handle = unsafe { CreateMutexA(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
         if handle.is_null() || unsafe { GetLastError() } == 183 {
             eprintln!("Another instance is already running, exiting.");
             std::process::exit(0);
         }
 
-        // File-based logging (stderr may be closed as a service)
-        use tracing_subscriber::EnvFilter;
-        let log_path = format!("{}/session-manager.log", log_dir());
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .expect("Failed to open log file");
-
         tracing_subscriber::fmt()
             .with_env_filter(
-                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "info".into()),
             )
-            .with_writer(std::sync::Mutex::new(log_file))
-            .with_ansi(false)
             .init();
-
         let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
         rt.block_on(run());
     }

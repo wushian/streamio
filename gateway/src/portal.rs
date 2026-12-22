@@ -6,8 +6,9 @@
 
 use crate::middleware::RequireSession;
 use crate::AppState;
+use streamio_types::vdi::{self, control};
 use axum::{extract::{Path, State}, http::StatusCode, response::IntoResponse, Json};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use uuid::Uuid;
 
 /// GET /api/me — returns the authenticated user's info.
@@ -39,7 +40,7 @@ pub async fn my_vdis(
         Ok(rows) => {
             let mut vdis = Vec::new();
 
-            for (host_id, host_url, host_label, platform, healthy) in rows {
+            for (host_id, _host_url, host_label, platform, healthy) in rows {
                 // Check if there's an active session for this user on this host
                 let session = sqlx::query_as::<_, (String, i32, Option<String>, String)>(
                     "SELECT id, backend_port, os_user, status
@@ -121,37 +122,7 @@ pub async fn connect(
             .into_response();
     }
 
-    // Check if user already has an active or disconnected session on this host
-    let existing = sqlx::query_as::<_, (String, i32)>(
-        "SELECT id, backend_port FROM vdi_sessions
-         WHERE user_sub = $1 AND host_id = $2 AND status IN ('active', 'disconnected')
-         LIMIT 1",
-    )
-    .bind(&claims.sub)
-    .bind(host_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    if let Some((session_id, port)) = existing {
-        // Reactivate and return existing session (backend is still running)
-        let _ = sqlx::query("UPDATE vdi_sessions SET status = 'active', last_activity = now() WHERE id = $1")
-            .bind(&session_id)
-            .execute(&state.db)
-            .await;
-
-        let stream_url = format!("{}/vdi/{}", state.config.gateway_origin, session_id);
-
-        info!("Reconnecting to existing session {} on port {}", session_id, port);
-        return Json(serde_json::json!({
-            "session_id": session_id,
-            "stream_url": stream_url,
-            "status": "reconnected",
-        }))
-        .into_response();
-    }
-
+    // Always ask the manager to validate the current OS logon, including on reconnect.
     // Get host URL
     let host_url = match get_host_url(&state.db, host_id).await {
         Some(url) => url,
@@ -183,9 +154,8 @@ pub async fn connect(
         claims.sub, host_id, width, height
     );
 
-    let resp = match client
-        .post(&create_url)
-        .json(&session_req)
+    let resp = match control::request(&client, reqwest::Method::POST, &host_url,
+        "/api/sessions", Some(&session_req))
         .send()
         .await
     {
@@ -202,6 +172,9 @@ pub async fn connect(
 
     if !resp.status().is_success() {
         let status = resp.status();
+        if status == StatusCode::CONFLICT || status == StatusCode::FORBIDDEN {
+            return (status, Json(serde_json::json!({"error": "No authorized active desktop for this user"}))).into_response();
+        }
         let body = resp.text().await.unwrap_or_default();
         error!("Session manager returned {}: {}", status, body);
         return (
@@ -224,9 +197,13 @@ pub async fn connect(
     };
 
     // Store session in gateway DB
-    let _ = sqlx::query(
+    let saved = sqlx::query(
         "INSERT INTO vdi_sessions (id, user_sub, user_email, host_id, backend_port, display_index, os_user, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active')
+         ON CONFLICT (id) DO UPDATE SET status = 'active', last_activity = now()
+         WHERE vdi_sessions.user_sub = EXCLUDED.user_sub AND vdi_sessions.host_id = EXCLUDED.host_id
+           AND vdi_sessions.backend_port = EXCLUDED.backend_port AND vdi_sessions.os_user = EXCLUDED.os_user
+           AND vdi_sessions.status <> 'terminated'",
     )
     .bind(&session_resp.session_id)
     .bind(&claims.sub)
@@ -237,6 +214,10 @@ pub async fn connect(
     .bind(&session_resp.os_user)
     .execute(&state.db)
     .await;
+
+    if !saved.is_ok_and(|r| r.rows_affected() == 1) {
+        return StatusCode::CONFLICT.into_response();
+    }
 
     // Stream URL goes through the gateway — browser can't reach private IPs directly
     let stream_url = format!("{}/vdi/{}", state.config.gateway_origin, session_resp.session_id);
@@ -292,20 +273,23 @@ pub async fn disconnect(
         }
     };
 
-    // Notify session manager (it keeps the backend alive, just marks inactive)
+    // Stop the managed stream while preserving the Windows logon.
     if let Some(host_url) = get_host_url(&state.db, host_id).await {
         let client = reqwest::Client::new();
-        let url = format!("{}/api/sessions/{}", host_url, session_id);
-        let _ = client.delete(&url).send().await;
+        let path = format!("/api/sessions/{}", session_id);
+        let result = control::request(&client, reqwest::Method::DELETE, &host_url, &path, None::<&()>).send().await;
+        if !result.is_ok_and(|r| r.status().is_success() || r.status() == StatusCode::NOT_FOUND) {
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
     }
 
-    // Mark disconnected (not terminated — backend is still alive for reconnect)
+    // Reconnect always revalidates the OS identity.
     let _ = sqlx::query("UPDATE vdi_sessions SET status = 'disconnected' WHERE id = $1")
         .bind(&session_id)
         .execute(&state.db)
         .await;
 
-    info!("Session {} disconnected for user {} (backend kept alive)", session_id, claims.sub);
+    info!("Session {} disconnected for user {}", session_id, claims.sub);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -329,13 +313,21 @@ pub async fn vdi_stream_ui(
 /// GET /vdi/{session_id}/ws — proxy WebSocket to the session's backend.
 pub async fn vdi_ws_proxy(
     ws: axum::extract::ws::WebSocketUpgrade,
+    headers: axum::http::HeaderMap,
     RequireSession(claims): RequireSession,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> axum::response::Response {
+    // Only the configured portal may initiate a cookie-authenticated stream.
+    if headers.get("origin").and_then(|h| h.to_str().ok())
+        != Some(state.config.gateway_origin.trim_end_matches('/')) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // Look up the session and verify ownership
     let row = sqlx::query_as::<_, (Uuid, i32)>(
-        "SELECT host_id, backend_port FROM vdi_sessions WHERE id = $1 AND user_sub = $2 AND status = 'active'",
+        "SELECT v.host_id, v.backend_port FROM vdi_sessions v
+         JOIN user_host_assignments a ON a.host_id = v.host_id AND a.user_sub = v.user_sub
+         WHERE v.id = $1 AND v.user_sub = $2 AND v.status = 'active'",
     )
     .bind(&session_id)
     .bind(&claims.sub)
@@ -354,20 +346,32 @@ pub async fn vdi_ws_proxy(
         None => return (StatusCode::NOT_FOUND, "Host not found").into_response(),
     };
 
-    // Build the backend WebSocket URL
-    // host_url is like "http://192.168.4.140:9100", backend is on a different port
-    let host_base = host_url.split(':').take(2).collect::<Vec<_>>().join(":");
-    let backend_ws_url = format!("{}:{}/ws", host_base.replacen("http", "ws", 1), backend_port);
+    let path = format!("/api/sessions/{session_id}");
+    let live = control::request(&reqwest::Client::new(), reqwest::Method::GET, &host_url,
+        &path, None::<&()>).send().await;
+    let live = match live {
+        Ok(r) if r.status().is_success() => r.json::<streamio_types::SessionInfo>().await.ok(),
+        _ => None,
+    };
+    if !live.is_some_and(|d| d.user_id == claims.sub && d.session_id == session_id
+        && i32::from(d.backend_port) == backend_port) {
+        return StatusCode::CONFLICT.into_response();
+    }
 
-    info!("Proxying VDI WS for session {} → {}", session_id, backend_ws_url);
-
-    // Issue a token for the backend
-    let token = match state.session.issue(
-        claims.sub.clone(),
-        claims.email.clone(),
-        claims.role.clone(),
-        None,
-    ) {
+    let Ok(mut endpoint) = reqwest::Url::parse(&host_url) else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let scheme = match endpoint.scheme() {
+        "http" => "ws",
+        "https" => "wss",
+        _ => return StatusCode::BAD_GATEWAY.into_response(),
+    };
+    if endpoint.set_scheme(scheme).is_err() || endpoint.set_port(Some(backend_port as u16)).is_err() {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    endpoint.set_path("/ws");
+    let backend_ws_url = endpoint.to_string();
+    let token = match vdi::ticket(&control::secret(), &claims.sub, &session_id) {
         Ok(t) => t,
         Err(e) => {
             error!("Failed to issue JWT for VDI proxy: {e}");
@@ -375,13 +379,34 @@ pub async fn vdi_ws_proxy(
         }
     };
 
-    ws.on_upgrade(move |socket| vdi_proxy_websocket(socket, backend_ws_url, token))
+    let proof = vdi::backend_proof(&vdi::stream_key(&control::secret(), &session_id), &token);
+    ws.on_upgrade(move |socket| async move {
+        // Revoke existing connections too, including after removal of a host assignment.
+        let revoked = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                if !crate::session::active(state.redis.clone(), &claims).await { return; }
+                let authorized = tokio::time::timeout(std::time::Duration::from_secs(3),
+                    sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM vdi_sessions v
+                     JOIN user_host_assignments a ON a.host_id = v.host_id AND a.user_sub = v.user_sub
+                     WHERE v.id = $1 AND v.user_sub = $2 AND v.status = 'active')"
+                ).bind(&session_id).bind(&claims.sub).fetch_one(&state.db)).await;
+                if !matches!(authorized, Ok(Ok(true))) { return; }
+            }
+        };
+        tokio::select! {
+            _ = vdi_proxy_websocket(socket, backend_ws_url, token, proof) => {},
+            _ = revoked => {},
+        }
+    })
 }
 
 async fn vdi_proxy_websocket(
     client_ws: axum::extract::ws::WebSocket,
     backend_url: String,
     token: String,
+    proof: String,
 ) {
     use futures::{SinkExt, StreamExt};
     use axum::extract::ws::Message;
@@ -398,7 +423,12 @@ async fn vdi_proxy_websocket(
     };
 
     let backend_ws = match tokio_tungstenite::connect_async(request).await {
-        Ok((ws, _)) => ws,
+        Ok((ws, response)) if response.headers().get(vdi::PROOF_HEADER)
+            .is_some_and(|value| value.as_bytes() == proof.as_bytes()) => ws,
+        Ok(_) => {
+            error!("VDI backend failed session verification");
+            return;
+        }
         Err(e) => {
             error!("Failed to connect to backend WS at {}: {}", backend_url, e);
             return;

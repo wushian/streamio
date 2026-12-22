@@ -97,7 +97,7 @@ async fn create_session(
                 let backend_pid = match crate::launcher::launch_backend(
                     &state.sm.backend_path, &account.username, &account.password,
                     port, monitor_index, &session_id,
-                    &state.sm.token_secret, &state.sm.gateway_url,
+                    &req.user_id, &streamio_types::vdi::stream_key(&state.sm.token_secret, &session_id), &state.sm.gateway_url,
                 ) {
                     Ok(proc) => {
                         let pid = proc.pid;
@@ -218,7 +218,7 @@ async fn create_session(
     let backend_pid = match crate::launcher::launch_backend(
         &state.sm.backend_path, &account.username, &account.password,
         port, monitor_index, &session_id,
-        &state.sm.token_secret, &state.sm.gateway_url,
+        &req.user_id, &streamio_types::vdi::stream_key(&state.sm.token_secret, &session_id), &state.sm.gateway_url,
     ) {
         Ok(proc) => {
             let pid = proc.pid;

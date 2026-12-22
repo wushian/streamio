@@ -3,7 +3,6 @@
 //! Creates isolated local accounts per VDI user so each user gets
 //! their own profile directory, file isolation, and process identity.
 //!
-//! - **Windows**: `net.exe user` commands
 //! - **Linux**: `useradd`/`userdel` + `chpasswd`
 //! - **macOS**: `sysadminctl` / `dscl`
 
@@ -40,95 +39,6 @@ fn generate_password() -> String {
     let mixed = seed ^ (std::process::id() as u128);
     // 14 chars: "S3!" prefix + 8 hex + "xZ" suffix = meets complexity
     format!("S3!{:08x}xZ", mixed as u32)
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Windows — net.exe user
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[cfg(windows)]
-mod windows_impl {
-    use super::*;
-
-    pub fn create_or_get_account(user_id: &str) -> Result<OsAccount> {
-        let username = derive_username(user_id);
-        let password = generate_password();
-
-        let check = std::process::Command::new(r"C:\Windows\system32\net.exe")
-            .args(["user", &username])
-            .output()?;
-
-        if check.status.success() {
-            info!("Account {} already exists, resetting password", username);
-            let reset = std::process::Command::new(r"C:\Windows\system32\net.exe")
-                .args(["user", &username, &password])
-                .output()?;
-            if !reset.status.success() {
-                return Err(anyhow!(
-                    "Failed to reset password for {}: {}",
-                    username,
-                    String::from_utf8_lossy(&reset.stderr)
-                ));
-            }
-        } else {
-            info!("Creating local account: {}", username);
-            let create = std::process::Command::new(r"C:\Windows\system32\net.exe")
-                .args(["user", &username, &password, "/add"])
-                .output()?;
-
-            if !create.status.success() {
-                let stdout = String::from_utf8_lossy(&create.stdout);
-                let stderr = String::from_utf8_lossy(&create.stderr);
-                return Err(anyhow!(
-                    "Failed to create account {}: stdout=[{}] stderr=[{}]",
-                    username,
-                    stdout.trim(),
-                    stderr.trim()
-                ));
-            }
-
-            // Set password to never expire
-            let _ = std::process::Command::new(r"C:\Windows\system32\wbem\WMIC.exe")
-                .args([
-                    "useraccount",
-                    "where",
-                    &format!("name='{}'", username),
-                    "set",
-                    "PasswordExpires=false",
-                ])
-                .output();
-
-            info!("Created local account: {}", username);
-        }
-
-        Ok(OsAccount { username, password })
-    }
-
-    pub fn delete_account(username: &str) -> Result<()> {
-        info!("Deleting account: {}", username);
-
-        let output = std::process::Command::new(r"C:\Windows\system32\net.exe")
-            .args(["user", username, "/delete"])
-            .output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("not found") {
-                warn!("Account {} not found (already deleted?)", username);
-                return Ok(());
-            }
-            return Err(anyhow!("Failed to delete account {}: {}", username, stderr));
-        }
-
-        let profile_path = format!(r"C:\Users\{}", username);
-        if std::path::Path::new(&profile_path).exists() {
-            info!("Removing profile directory: {}", profile_path);
-            let _ = std::fs::remove_dir_all(&profile_path);
-        }
-
-        info!("Deleted account: {}", username);
-        Ok(())
-    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -340,8 +250,6 @@ mod macos_impl {
 // ═══════════════════════════════════════════════════════════════════════════════
 
 pub fn create_or_get_account(user_id: &str) -> Result<OsAccount> {
-    #[cfg(windows)]
-    { windows_impl::create_or_get_account(user_id) }
     #[cfg(target_os = "linux")]
     { linux_impl::create_or_get_account(user_id) }
     #[cfg(target_os = "macos")]
@@ -350,8 +258,6 @@ pub fn create_or_get_account(user_id: &str) -> Result<OsAccount> {
 
 #[allow(dead_code)]
 pub fn delete_account(username: &str) -> Result<()> {
-    #[cfg(windows)]
-    { windows_impl::delete_account(username) }
     #[cfg(target_os = "linux")]
     { linux_impl::delete_account(username) }
     #[cfg(target_os = "macos")]

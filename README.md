@@ -1,163 +1,75 @@
 # Streamio
 
-Multi-session VDI without RDS licensing. Multiple users connect via browser to a single Windows host — each gets an isolated virtual display, dedicated input routing, and a separate user account. No Remote Desktop Services, no CALs, no plugins.
+Streamio streams an interactive desktop to a browser using WebRTC and GStreamer. The Windows session manager attaches to an **existing Windows logon** for the authenticated user. Each managed desktop runs under a separate standard Windows account and in a separate interactive session.
 
-## What It Does
+## Windows isolation
 
-Streamio turns a single Windows machine into a multi-user remote desktop server. Each user gets:
-
-- **Their own virtual display** — created on demand via a custom IddCx driver
-- **Their own screen capture pipeline** — hardware-accelerated H.264 encoding via GStreamer + WebRTC
-- **Isolated input** — mouse and keyboard routed only to their display, no cross-session interference
-- **A separate local Windows account** — file and profile isolation
-- **Browser-only access** — zero-install client, works in any modern browser
-
-```
-                        ┌──────────────────────────────────────────────────┐
-                        │             Windows Host (Single Machine)         │
-                        │                                                  │
-  Browser (User A) ───► │  Backend A  (port 9001, virtual display 1)       │
-  Browser (User B) ───► │  Backend B  (port 9002, virtual display 2)       │
-  Browser (User C) ───► │  Backend C  (port 9003, virtual display 3)       │
-                        │       ▲           ▲           ▲                  │
-                        │       └───────────┼───────────┘                  │
-                        │                   │                              │
-                        │          Session Manager                         │
-                        │     (creates displays, launches backends,        │
-                        │      routes input, manages accounts)             │
-                        │                   │                              │
-                        │    ┌──────────────┼──────────────┐               │
-                        │    │              │              │               │
-                        │  IddCx Driver  VHID Driver   display-ctl        │
-                        │  (virtual       (keyboard     (display           │
-                        │   monitors)      injection)    management)       │
-                        └──────────────────────────────────────────────────┘
-                                            ▲
-                                            │
-                              Gateway (OIDC auth, WebSocket proxy)
-                                            ▲
-                                            │
-                                   Users via browser
+```text
+Browser → OIDC gateway → signed request → LocalSystem session manager
+                                         ├─ SID A, logon A → backend A
+                                         └─ SID B, logon B → backend B
 ```
 
-### Streamio vs RDS
+- The gateway checks the host assignment, session owner and current manager state. A managed backend accepts only short-lived tickets for its owner and session. The browser connects through the gateway.
+- The manager matches the configured SID against active WTS user tokens. Missing, ambiguous, elevated or mismatched logons are rejected. A reconnect must match the Windows session ID and authentication LUID. Stored PIDs and old display assignments cannot establish identity.
+- The backend runs on the user's default desktop with the user's profile and environment. It captures monitor 0 and injects input locally. Managed Windows audio is disabled to avoid sharing host audio. The user cannot select another display in the URL.
+- Disconnect stops the managed Windows backend. User applications remain in the Windows logon. Loss of the logon or manager also stops the backend. Opening the desktop again goes through the manager.
+- The host must supply the logons. Streamio does not turn one interactive desktop into multiple independent desktops or create RDS sessions. Use a dedicated host or VM per user when the OS cannot provide simultaneous active logons. Follow the Windows deployment and licensing requirements for your environment.
+- Windows account permissions still govern access to shared folders, devices and network resources. Use separate VMs for users requiring separate kernels or isolation from host administrators.
 
-| | RDS | Streamio |
-|---|---|---|
-| Separate displays per user | Yes | Yes (IddCx virtual displays) |
-| Input isolation | Yes | Yes (per-session SendInput + VHID) |
-| File/profile isolation | Yes | Yes (separate local accounts) |
-| Browser-only client | RD Web Client | Yes (WebRTC, zero install) |
-| GPU-accelerated encoding | RemoteFX (deprecated) | Yes (H.264 via GStreamer) |
-| NAT traversal | Needs RD Gateway | Built-in (WebRTC ICE) |
-| **RDS CAL licensing** | **Required** | **Not needed** |
+## Release packages
 
----
+The GitHub Actions **Release** workflow builds and tests the Windows desktop, gateway and session manager together. Each Windows ZIP has all three executables at the root, the GStreamer runtime and plugins, licenses and this guide. Use an administrator-owned installation directory. The ZIP excludes local settings and credentials. Configure the service environments separately and keep them outside the extracted folder. The Windows bundle includes the runtime, so a separate GStreamer installation is only needed for source builds.
 
-## Components
+Linux x86-64 and macOS arm64 tarballs contain the standalone streaming backend. Configure Apple Developer ID credentials in the `dev` environment for distribution signing. Without them, the macOS build uses an ad hoc signature. Manual builds always use the ad hoc signature.
 
-### Backend (`streamio`)
+- Run **Actions → Release → Run workflow** with an optional version such as `1.2.3-rc.1` to test all three packages as workflow artifacts. This never creates a release, even for a tag.
+- Pushing a tag such as `v1.2.3` publishes only after all builds and checks pass. A suffix such as `-rc.1` marks a prerelease. Download the archive for your platform and verify its SHA-256 against `SHA256SUMS`. Run each executable with `--version` to check the build before deployment.
 
-Per-user process that captures one virtual display and streams it to the browser.
+## Quick start
 
-- GStreamer pipeline: `d3d11screencapturesrc` → H.264 encoder → `webrtcbin`
-- Hardware encoder chain: AMF → NVENC → QuickSync → x264 fallback
-- Bidirectional audio via Opus
-- Receives input events over WebSocket, forwards to session manager via named pipe
-- Platform support: Windows (primary), macOS (AVFoundation), Linux (X11/PipeWire)
+### Windows managed desktops
 
-### Session Manager (`streamio-session-manager`)
+1. Provision a separate **standard** Windows account per user. Obtain the exact OIDC subject from the gateway and the account SID using `whoami /user` inside that user's logon. Use one trusted OIDC issuer per deployment. Restrict access to the manager configuration and binaries to administrators.
+2. Set independent high-entropy secrets of at least 32 bytes. Set `JWT_SECRET` only on the gateway. Set `VDI_SECRET` on the gateway and trusted managers only, in service-specific environments. Never use machine-wide environment variables for secrets. Keep clocks synchronized.
+3. Configure the manager's `WINDOWS_USERS` with a JSON array like the example below. Replace both example identifiers. A single entry is sufficient for a dedicated VM.
 
-Windows service running as SYSTEM. Orchestrates all per-user resources.
-
-- **Display management** — creates/destroys virtual displays via `display-ctl` + IddCx driver
-- **Account management** — creates local Windows accounts per VDI user
-- **Backend launcher** — spawns backend processes via `schtasks` in the interactive desktop session
-- **Input routing** — per-session named pipes, translates coordinates to display region, injects via SendInput (mouse) and VHID (keyboard)
-- **REST API** — for gateway or direct use (`POST/DELETE/GET /api/sessions`)
-
-### Gateway (`streamio-gateway`)
-
-Authentication and routing layer. Can run on the same host or remotely.
-
-- OIDC authentication (Google, Keycloak, Azure AD, Okta, etc.)
-- Per-user desktop assignment with automatic backend provisioning
-- WebSocket proxy: browser ↔ gateway ↔ backend
-- Admin panel (web UI + REST API) for managing backends, users, sessions
-- Optional KubeVirt VM provisioner for cloud deployments
-
-### Drivers
-
-- **VHID driver** (`driver/vhid/`) — KMDF driver using Windows Virtual HID Framework. Provides a virtual HID device for keyboard injection that works even on the lock screen.
-- **Virtual display driver** (`driver/display/`) — IddCx UMDF2 indirect display driver. Creates virtual monitors on demand — each appears as a real display in Windows.
-- **display-ctl** (`display-ctl/`) — CLI tool to manage virtual displays: `display-ctl create 1920 1080 60`, `display-ctl remove <index>`, `display-ctl list`.
-
-### Shared Types (`streamio-types`)
-
-Common types used across crates: `InputEvent`, `SignalingMessage`, `SessionClaims`, `BackendInfo`.
-
----
-
-## Quick Start
-
-### Standalone (single user, no auth)
-
-```bash
-# macOS or Linux — just run the backend directly
-./streamio
-# Open http://localhost:8123
-```
-
-### Multi-Session VDI (Windows host)
-
-**Prerequisites on the Windows host:**
-- VHID driver installed (`pnputil /add-driver streamio-vhid.inf /install`)
-- Virtual display driver installed (`pnputil /add-driver streamio-display.inf /install`)
-- Test signing enabled (`bcdedit /set testsigning on`)
-- GStreamer MSVC x86_64 installed to `C:\gstreamer\1.0\msvc_x86_64\`
-- Executables in `C:\Program Files\Streamio\`: `streamio.exe`, `streamio-session-manager.exe`, `display-ctl.exe`
-
-**Start the session manager** (from the interactive desktop, not SSH):
-```cmd
-"C:\Program Files\Streamio\streamio-session-manager.exe"
-```
-
-**Create a session:**
-```bash
-curl -X POST http://<host>:9100/api/sessions \
-  -H "Content-Type: application/json" \
-  -d '{"user_id": "alice", "width": 1920, "height": 1080}'
-```
-
-Response:
 ```json
-{
-  "session_id": "a1b2c3d4-...",
-  "backend_port": 9001,
-  "display_index": 1,
-  "display_rect": [1920, 0, 1920, 1080]
-}
+[
+  {"sub":"oidc-subject-A","sid":"S-1-5-21-111-222-333-1001"},
+  {"sub":"oidc-subject-B","sid":"S-1-5-21-111-222-333-1002"}
+]
 ```
 
-**Connect:** Open `http://<host>:9001` in your browser.
+4. Extract the Windows package, or install a source build and GStreamer in administrator-controlled paths. Run `streamio-session-manager.exe` as LocalSystem with the privileges required by [WTSQueryUserToken](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsqueryusertoken) and [CreateProcessAsUserW](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw), using a service wrapper. The manager never takes a Windows password. Neither the legacy input helper nor the virtual display drivers are required.
+5. Set a stable UUID in `HOST_ID`, the gateway base URL in `GATEWAY_URL` and the manager base URL in `SESSION_MANAGER_URL` for registration. Restrict manager port 9100 and backend ports 9001–9999 to the gateway. Use an encrypted private network or TLS termination for all internal HTTP and WebSocket hops. Signed requests do not encrypt traffic. With HTTPS manager URLs, provide WSS termination on the backend ports as well.
+6. Sign in to Windows and keep the assigned desktop active and unlocked. In the gateway admin panel assign the user to the host. Connect through `/portal`. HTTP 403 indicates an unassigned or unmapped identity. HTTP 409 indicates no unique eligible active desktop or a session conflict.
 
-**List sessions:**
+### Upgrade and verification
+
+Upgrade gateway, manager and backends together. Stop legacy backends, scheduled tasks and input helpers first. Retire the old shared credentials and rotate any secrets previously stored in startup scripts or environment dumps. Review existing scheduled tasks, `C:\ProgramData\Streamio\start-backend-*.bat` and `backend-diag-*.txt` under `C:\build`, `C:\Users\Public` and `C:\Windows\Temp`. This upgrade does not remove files, tasks or accounts. Reconnect from the portal after upgrading.
+
+Set `GATEWAY_ORIGIN` to the exact browser origin, including scheme and non-default port. Redis holds a separate grant per browser login. A new login in the same browser or logout revokes the previous grant. Active streams recheck the grant and host assignment every five seconds and close on a failed check. Existing cookies issued by older builds require a fresh login.
+
+Run `cargo test --locked --workspace`. For a two-user smoke test, run `query session` and `Get-Process streamio -IncludeUserName | Select-Object Id,SessionId,UserName` as an administrator. Confirm different expected accounts and session IDs. Type different text into each user's editor and verify independent focus, profile directories and clipboard. Disconnect A, reconnect A, then sign A out of Windows. B must remain unaffected and A must be refused until a new logon exists. Verify anonymous manager requests and attempts to reuse another user's ticket fail. With A streaming in one tab, log out in a second tab and verify that A's stream stops and B remains connected. Repeat after removing A's host assignment.
+
+### Local standalone development
+
 ```bash
-curl http://<host>:9100/api/sessions
+STREAMIO_DEV_NO_AUTH=1 ./streamio
+# Open http://127.0.0.1:8123 on the same computer
 ```
 
-**Destroy a session:**
-```bash
-curl -X DELETE http://<host>:9100/api/sessions/<session_id>
-```
+Only use this mode on a trusted development machine. The unauthenticated server binds to loopback. Managed sessions always require authentication.
 
-### Docker Compose (gateway + backend + Postgres + Redis)
+### Docker Compose (gateway, Postgres and Redis)
 
 For development or single-user gateway mode:
 
-1. Copy `.env.example` to `.env` and fill in OIDC credentials:
+1. Create `.env` and fill in the secrets and OIDC credentials.
 ```bash
-JWT_SECRET=a-long-random-secret-at-least-32-chars
+JWT_SECRET=<independent-random-cookie-key>
+VDI_SECRET=<independent-random-manager-key>
 OIDC_ISSUER_URL=https://accounts.google.com
 OIDC_CLIENT_ID=your-client-id.apps.googleusercontent.com
 OIDC_CLIENT_SECRET=your-client-secret
@@ -186,7 +98,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 **macOS:**
 ```bash
-brew install gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad gst-plugins-ugly pkgconf
+brew install gstreamer libnice pkgconf
 ```
 
 **Ubuntu/Debian:**
@@ -247,9 +159,9 @@ Produces a `dist/` directory with the binary and all GStreamer shared libraries 
 | `PORT` | `8123` | HTTP server port |
 | `FPS` | `30` | Screen capture framerate |
 | `DISPLAY_INDEX` | `0` | Virtual display index to capture |
-| `SESSION_ID` | _(empty)_ | Session ID for input pipe name (set by session manager) |
+| `SESSION_ID` | _(empty)_ | Session ID bound to `OWNER_SUB` by the manager |
 | `ENABLE_AUDIO` | `0` | Set to `1` to enable audio capture/playback |
-| `BACKEND_TOKEN_SECRET` | _(empty)_ | JWT secret shared with gateway. Empty = no auth (dev mode) |
+| `BACKEND_TOKEN_SECRET` | _(empty)_ | Managed session key derived by the manager. Never use `VDI_SECRET` here |
 | `GATEWAY_URL` | _(empty)_ | Gateway URL for self-registration |
 | `BACKEND_ID` | _(empty)_ | UUID identifying this instance |
 | `GATEWAY_ORIGIN` | _(empty)_ | CORS allowed origin. Empty = all origins (dev mode) |
@@ -261,8 +173,9 @@ Produces a `dist/` directory with the binary and all GStreamer shared libraries 
 |----------|---------|-------------|
 | `SESSION_MANAGER_PORT` | `9100` | REST API port |
 | `BACKEND_PATH` | `C:\Program Files\Streamio\streamio.exe` | Path to backend executable |
-| `BACKEND_TOKEN_SECRET` | _(empty)_ | Token secret passed to launched backends |
-| `GATEWAY_URL` | _(empty)_ | Gateway URL passed to launched backends |
+| `VDI_SECRET` | required | Service-only signing secret shared with the gateway |
+| `WINDOWS_USERS` | required on Windows | Unique OIDC subject to Windows SID mappings |
+| `GATEWAY_URL` | _(empty)_ | Gateway URL for host registration |
 
 ### Gateway (`streamio-gateway`)
 
@@ -270,7 +183,9 @@ Produces a `dist/` directory with the binary and all GStreamer shared libraries 
 |----------|---------|----------|-------------|
 | `GATEWAY_PORT` | `8080` | No | HTTP listen port |
 | `GATEWAY_ORIGIN` | `http://localhost:8080` | No | Public URL (CORS + cookie domain) |
-| `JWT_SECRET` | — | **Yes** | JWT signing secret (must match `BACKEND_TOKEN_SECRET`) |
+| `JWT_SECRET` | — | **Yes** | Browser cookie signing key |
+| `VDI_SECRET` | — | **Yes** | Independent manager authentication key |
+| `STREAMIO_LEGACY_POOL` | `0` | No | Set to `1` only for legacy shared desktops. This enables `/stream`, `/ws` and signed `/internal/register` outside the isolated VDI flow |
 | `DATABASE_URL` | — | **Yes** | PostgreSQL connection string |
 | `REDIS_URL` | `redis://127.0.0.1/` | No | Redis connection string |
 | `OIDC_ISSUER_URL` | — | **Yes** | OIDC discovery URL |
@@ -379,12 +294,9 @@ streamio/
 ├── session-manager/            # Windows service — multi-session orchestrator
 │   └── src/
 │       ├── main.rs             # Service entry, HTTP API, session lifecycle
-│       ├── display.rs          # Virtual display create/destroy
-│       ├── accounts.rs         # Local Windows account management
-│       ├── launcher.rs         # Backend process launcher (schtasks)
-│       ├── input_router.rs     # Per-session input: SendInput mouse, VHID keyboard
-│       ├── window_mgr.rs       # Window confinement (stub)
-│       └── api.rs              # REST API handlers
+│       ├── windows.rs          # Windows session admission and lifecycle
+│       ├── windows_process.rs  # WTS token validation, process and job management
+│       └── api.rs              # Unix session handlers
 ├── types/                      # Shared types (InputEvent, SignalingMessage, etc.)
 ├── display-ctl/                # CLI for virtual display management
 ├── service/                    # Legacy input helper (being replaced by session-manager)

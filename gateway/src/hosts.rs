@@ -4,7 +4,8 @@
 //! with the gateway and accept session creation requests. Admins assign
 //! users to hosts; the gateway proxies connections accordingly.
 
-use crate::AppState;
+use crate::{AppState, middleware::RequireAdmin};
+use streamio_types::vdi::control;
 use axum::{
     extract::{Path, State},
     http::StatusCode,
@@ -73,7 +74,9 @@ pub async fn host_heartbeat(
 
 // ── Admin API — host management ─────────────────────────────────────────────
 
-pub async fn list_hosts(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn list_hosts(
+    _: RequireAdmin,
+    State(state): State<AppState>) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, (Uuid, String, Option<String>, String, bool, i32)>(
         "SELECT h.id, h.url, h.label, h.platform, h.healthy, h.max_sessions
          FROM hosts h ORDER BY h.label, h.url",
@@ -125,6 +128,7 @@ pub async fn list_hosts(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 pub async fn create_host(
+    _: RequireAdmin,
     State(state): State<AppState>,
     Json(req): Json<streamio_types::HostRegisterRequest>,
 ) -> impl IntoResponse {
@@ -133,6 +137,7 @@ pub async fn create_host(
 }
 
 pub async fn delete_host(
+    _: RequireAdmin,
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> impl IntoResponse {
@@ -162,7 +167,9 @@ pub async fn delete_host(
 
 // ── Admin API — known users (for assignment dropdowns) ──────────────────────
 
-pub async fn list_known_users(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn list_known_users(
+    _: RequireAdmin,
+    State(state): State<AppState>) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
         "SELECT sub, email, display_name FROM known_users ORDER BY email, sub",
     )
@@ -192,7 +199,9 @@ pub async fn list_known_users(State(state): State<AppState>) -> impl IntoRespons
 
 // ── Admin API — user-host assignments ───────────────────────────────────────
 
-pub async fn list_host_assignments(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn list_host_assignments(
+    _: RequireAdmin,
+    State(state): State<AppState>) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, (String, Option<String>, Uuid, Option<String>, i32)>(
         "SELECT uha.user_sub, ku.email, uha.host_id, h.label, uha.priority
          FROM user_host_assignments uha
@@ -227,6 +236,7 @@ pub async fn list_host_assignments(State(state): State<AppState>) -> impl IntoRe
 }
 
 pub async fn create_host_assignment(
+    _: RequireAdmin,
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
@@ -283,6 +293,7 @@ pub async fn create_host_assignment(
 }
 
 pub async fn delete_host_assignment(
+    _: RequireAdmin,
     State(state): State<AppState>,
     Path((sub, host_id)): Path<(String, Uuid)>,
 ) -> impl IntoResponse {
@@ -303,7 +314,9 @@ pub async fn delete_host_assignment(
 
 // ── Admin API — VDI session management ──────────────────────────────────────
 
-pub async fn list_vdi_sessions(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn list_vdi_sessions(
+    _: RequireAdmin,
+    State(state): State<AppState>) -> impl IntoResponse {
     let rows = sqlx::query_as::<_, (String, String, Option<String>, Uuid, Option<String>, i32, Option<String>, String, String)>(
         "SELECT vs.id, vs.user_sub, vs.user_email, vs.host_id, h.label, vs.backend_port,
                 vs.os_user, vs.status, vs.created_at::text
@@ -345,6 +358,7 @@ pub async fn list_vdi_sessions(State(state): State<AppState>) -> impl IntoRespon
 }
 
 pub async fn kill_vdi_session(
+    _: RequireAdmin,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> impl IntoResponse {
@@ -371,8 +385,8 @@ pub async fn kill_vdi_session(
             // Call session manager to destroy the session
             if let Some(url) = host_url {
                 let client = reqwest::Client::new();
-                let destroy_url = format!("{}/api/sessions/{}", url, session_id);
-                match client.delete(&destroy_url).send().await {
+                let path = format!("/api/sessions/{}", session_id);
+                match control::request(&client, reqwest::Method::DELETE, &url, &path, None::<&()>).send().await {
                     Ok(resp) if resp.status().is_success() => {
                         info!("Session {} destroyed on host {}", session_id, host_id);
                     }
@@ -424,8 +438,7 @@ pub async fn host_health_poll_task(db: sqlx::PgPool) {
 
         if let Ok(hosts) = hosts {
             for (id, url) in hosts {
-                let health_url = format!("{}/api/sessions", url);
-                let healthy = client.get(&health_url).send().await.map(|r| r.status().is_success()).unwrap_or(false);
+                let healthy = control::request(&client, reqwest::Method::GET, &url, "/api/sessions", None::<&()>).send().await.map(|r| r.status().is_success()).unwrap_or(false);
 
                 let _ = sqlx::query(
                     "UPDATE hosts SET healthy = $1, last_seen = CASE WHEN $1 THEN now() ELSE last_seen END WHERE id = $2",

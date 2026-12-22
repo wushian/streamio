@@ -56,7 +56,7 @@ elif [[ "$OS" == "Linux" ]]; then
 fi
 
 echo "=== Building release binary ==="
-cargo build --release -p streamio
+cargo build --release --locked -p streamio
 
 if [ ! -f "$BINARY" ]; then
     echo "ERROR: Binary not found at $BINARY"
@@ -86,7 +86,7 @@ if [[ "$OS" == "Darwin" ]]; then
         echo "ERROR: Cannot find GStreamer library path from binary"
         exit 1
     fi
-    GST_PLUGIN_DIR="$GST_LIB_DIR/gstreamer-1.0"
+    GST_PLUGIN_DIR="$(brew --prefix)/lib/gstreamer-1.0"
 
     # Resolve real path (Homebrew symlinks opt/ -> Cellar/)
     GST_REAL_DIR=$(cd "$GST_LIB_DIR/.." && pwd -P)
@@ -186,7 +186,7 @@ for round in $(seq 1 $MAX_ROUNDS); do
 
     for bin in "${ALL_BINS[@]}"; do
         if [[ "$OS" == "Darwin" ]]; then
-            deps=$(otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -v "^/usr/lib" | grep -v "^/System" | grep -v "^@")
+            deps=$(otool -L "$bin" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -v "^/usr/lib" | grep -v "^/System" | grep -v "^@" || true)
         elif [[ "$OS" == "Windows" ]]; then
             # Use objdump to list DLL imports, then resolve from GStreamer bin dir
             deps=""
@@ -269,7 +269,7 @@ elif [[ "$OS" == "Darwin" ]]; then
 
     for target in "${FIX_FILES[@]}"; do
         # Get all non-system dependencies
-        deps=$(otool -L "$target" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -v "^/usr/lib" | grep -v "^/System" | grep -v "^@")
+        deps=$(otool -L "$target" 2>/dev/null | tail -n +2 | awk '{print $1}' | grep -v "^/usr/lib" | grep -v "^/System" | grep -v "^@" || true)
 
         for dep in $deps; do
             base=$(basename "$dep")

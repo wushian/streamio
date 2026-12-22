@@ -1,3 +1,6 @@
 /target
 /dist
 gst-registry.bin
+.env
+.env.*
+!.env.example

@@ -6,3 +6,12 @@ edition = "2021"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+hmac = "0.12"
+sha2 = "0.10"
+jsonwebtoken = "9"
+axum = { version = "0.7", optional = true }
+reqwest = { version = "0.12", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+
+[features]
+control = ["dep:axum", "dep:reqwest", "dep:serde_json"]

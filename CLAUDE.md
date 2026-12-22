@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Streamio — a Rust-based multi-session VDI system. Multiple users connect via browser to a single Windows host, each getting an isolated virtual display, input routing, and user account — all without RDS/RDP licensing. Streams screens via WebRTC using GStreamer with hardware H.264 encoding. Supports bidirectional audio and remote mouse/keyboard input injection.
+Streamio streams Windows desktops from existing, distinct interactive logons. See README.md for the SID mapping, deployment, migration and manual isolation tests.
 
 The `vdi-gateway` branch is the primary development branch with OIDC auth, per-user desktop assignment, KubeVirt VM provisioning, session manager, virtual display driver, and VHID input driver.
 
@@ -46,7 +46,7 @@ cargo build -p display-ctl                 # virtual display CLI
 cargo check --workspace
 
 # Run backend only (dev mode, no auth)
-cargo run -p streamio
+STREAMIO_DEV_NO_AUTH=1 cargo run -p streamio
 
 # Run with debug logging
 RUST_LOG=debug cargo run -p streamio-gateway
@@ -58,11 +58,11 @@ RUST_LOG=debug cargo run -p streamio-gateway
 docker compose up
 ```
 
-There are no tests in this project currently.
+Run `cargo test -p streamio-session-manager -p streamio-types -p streamio-gateway` on Windows.
 
 ## Releasing
 
-Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Push a `v*` tag to trigger builds for macOS and Linux, which run `bundle.sh` and upload archives to a GitHub Release. macOS builds require Apple Developer ID certificate secrets to be configured in the repo for code signing and notarization.
+The Release workflow builds a Windows ZIP with the backend, session manager and gateway, plus standalone Linux and macOS tarballs. Manual dispatch produces artifacts only. A version tag publishes the three archives and SHA256SUMS after all jobs pass. See README.md for signing and deployment.
 
 ## Environment Variables
 
@@ -70,10 +70,10 @@ Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pus
 - `PORT` — HTTP server port (default: 8123)
 - `FPS` — Capture framerate (default: 30)
 - `DISPLAY_INDEX` — Virtual display index to capture (default: 0)
-- `SESSION_ID` — Session identifier, used for per-session input pipe name
+- `SESSION_ID` — Session identifier paired with `OWNER_SUB`
 - `ENABLE_AUDIO` — Set to `1` to enable audio capture
 - `RUST_LOG` — Log level (default: `info`)
-- `BACKEND_TOKEN_SECRET` — Shared with gateway JWT secret; if empty, auth is bypassed (dev mode)
+- `BACKEND_TOKEN_SECRET` — Derived key for a single managed stream
 - `GATEWAY_ORIGIN` — Restrict CORS to this origin; if unset, `CorsLayer::permissive()` (dev mode)
 - `GATEWAY_URL` — Gateway base URL for self-registration on startup
 - `BACKEND_ID` — UUID identifying this backend instance in the registry
@@ -86,7 +86,7 @@ Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pus
 - `OIDC_ISSUER_URL` — OIDC provider discovery URL (e.g. `https://accounts.google.com`)
 - `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URI`
 - `DATABASE_URL` — PostgreSQL connection string
-- `REDIS_URL` — Redis connection string (default: `redis://127.0.0.1/`)
+- `REDIS_URL` — Redis connection string for PKCE and revocable browser login grants (default: `redis://127.0.0.1/`)
 - `ADMIN_SUBS` — Comma-separated OIDC subject IDs with admin role
 - `KUBEVIRT_ENABLED` — Set to `true` to enable KubeVirt VM provisioning
 - `KUBEVIRT_NAMESPACE` — Kubernetes namespace for VMs (default: `vdi`)
@@ -97,39 +97,19 @@ Releases are automated via GitHub Actions (`.github/workflows/release.yml`). Pus
 ### Session Manager (`streamio-session-manager`)
 - `SESSION_MANAGER_PORT` — REST API port (default: 9100)
 - `BACKEND_PATH` — Path to backend executable (default: `C:\Program Files\Streamio\streamio.exe`)
-- `BACKEND_TOKEN_SECRET` — Token secret passed to launched backends
+- `BACKEND_TOKEN_SECRET` — Deprecated on the manager. Configure `VDI_SECRET` for manager and gateway, and `WINDOWS_USERS` on Windows
 - `GATEWAY_URL` — Gateway URL passed to launched backends
 
 ## Architecture
 
-### Multi-Session VDI Architecture
+### Windows VDI architecture
 
-```
-Browser A ──► Gateway ──► Backend A (port 9001, display=1) ◄── Session Manager
-Browser B ──► Gateway ──► Backend B (port 9002, display=2) ◄── Session Manager
-                                                                     │
-                                    ┌────────────────────────────────┘
-                                    │
-                              Session Manager
-                              (SYSTEM service)
-                                    │
-                    ┌───────────────┼───────────────┐
-                    │               │               │
-              display.rs      launcher.rs    input_router.rs
-              (IddCx)        (schtasks)     (SendInput + VHID)
-```
-
-- **Gateway** authenticates users via OIDC PKCE flow, issues internal JWTs, proxies WebSocket to the user's assigned backend, and hosts the admin panel. Optionally provisions KubeVirt VMs.
-- **Session Manager** (Windows service, SYSTEM) orchestrates per-user resources: creates virtual displays via display-ctl, creates local Windows accounts, launches backend processes via schtasks, and routes input per-session.
-- **Backend** verifies `X-Session-Token` header on `/ws` upgrade, starts a GStreamer screen-capture pipeline per connection, and reports health via `/healthz`. One instance per user per display.
-- **Input flow**: Browser → WebSocket → Backend → named pipe (`\\.\pipe\streamio-input-<session_id>`) → Session Manager → SendInput (mouse) / VHID DeviceIoControl (keyboard).
-- **PostgreSQL** stores backend registry and user→backend assignments.
-- **Redis** holds PKCE verifiers + nonces (10-minute TTL) during login flow.
+The gateway authenticates with OIDC and checks host assignments. The LocalSystem manager verifies the configured SID, WTS session and logon LUID and launches the backend with the user's token and environment. Input stays inside that session. Managed Windows audio is disabled. The manager and gateway share a service key. Only a derived per-session key goes to the backend. Avoid logging environment variables.
 
 ### Gateway Source Layout
 
 - `gateway/src/auth.rs` — OIDC login/callback/logout; stores PKCE verifier+nonce in Redis; issues JWT cookie `sid`
-- `gateway/src/session.rs` — JWT issue/verify with `SessionClaims` (sub, email, role, backend_id, exp)
+- `gateway/src/session.rs` — JWT issue/verify with `SessionClaims` (jti, sub, email, role, backend_id, exp)
 - `gateway/src/middleware.rs` — `RequireSession` and `RequireAdmin` axum extractors
 - `gateway/src/registry.rs` — Backend pool (PostgreSQL), health polling every 30s, `get_or_assign()`
 - `gateway/src/proxy.rs` — WebSocket splice: client ↔ `tokio_tungstenite` ↔ backend
@@ -140,23 +120,20 @@ Browser B ──► Gateway ──► Backend B (port 9002, display=2) ◄──
 ### Session Manager Source Layout
 
 - `session-manager/src/main.rs` — Service entry, HTTP API server, session lifecycle
-- `session-manager/src/display.rs` — Creates/destroys virtual displays via display-ctl CLI
-- `session-manager/src/accounts.rs` — Creates/manages local Windows accounts per VDI user
-- `session-manager/src/launcher.rs` — Launches backend processes via schtasks (interactive desktop)
-- `session-manager/src/window_mgr.rs` — Window confinement via SetWinEventHook (stub)
-- `session-manager/src/input_router.rs` — Per-session named pipes, SendInput mouse injection, VHID keyboard injection
-- `session-manager/src/api.rs` — REST API handlers for gateway (`POST/DELETE/GET /api/sessions`)
+- `session-manager/src/windows.rs` — Windows admission and lifecycle
+- `session-manager/src/windows_process.rs` — interactive tokens and process jobs
+- `session-manager/src/api.rs` — Unix session management
 
 ### Backend Source Layout
 
 - `backend/src/main.rs` — GStreamer init, plugin validation, env var parsing
 - `backend/src/screen_capture.rs` — GStreamer pipeline (d3d11screencapturesrc → H.264 → webrtcbin), DXGI handover
 - `backend/src/screen_server.rs` — Axum HTTP/WS server, pipeline lifecycle, input forwarding
-- `backend/src/input.rs` — Input event handling (enigo for direct injection, named pipe for session manager)
+- `backend/src/input.rs` — Input event handling (enigo for direct injection, Unix sockets for managed Unix sessions)
 
 ### Drivers
 
-- **VHID driver** (`driver/vhid/`): KMDF driver using Windows VHF (Virtual HID Framework). Creates a virtual HID device with keyboard + absolute mouse descriptors. User-mode code sends HID reports via DeviceIoControl. Currently used for keyboard injection only — mouse via SendInput is more reliable.
+- **VHID driver** (`driver/vhid/`): KMDF driver using Windows VHF (Virtual HID Framework). Creates a virtual HID device with keyboard + absolute mouse descriptors. User-mode code sends HID reports via DeviceIoControl. Unused by managed Windows desktops.
 - **Virtual display driver** (`driver/display/`): IddCx UMDF2 indirect display driver. Creates virtual monitors on demand via `display-ctl create <width> <height> <refresh>`. Each virtual display appears as a separate HMONITOR in the Windows virtual desktop.
 - **display-ctl** (`display-ctl/`): Rust CLI tool that communicates with the IddCx driver to create/remove/list virtual displays.
 
@@ -167,10 +144,7 @@ Browser B ──► Gateway ──► Backend B (port 9002, display=2) ◄──
 - **HTML embedding**: `client/screen.html` and `client/admin.html` are embedded at compile time via `include_str!()`.
 - **Platform-conditional pipelines**: Screen capture source and hardware encoder use `#[cfg(target_os)]` — different GStreamer element names per platform.
 - **Plugin validation**: On startup, `main.rs` verifies required GStreamer plugins (webrtc, nice, dtls, srtp, rtp, videoconvertscale) are available.
-- **Dev mode (no auth)**: When `BACKEND_TOKEN_SECRET` is empty, the backend skips token verification. Gateway uses `CorsLayer::permissive()` when `GATEWAY_ORIGIN` is unset.
 - **DXGI handover**: When a WebSocket disconnects, the backend preserves its GStreamer pipeline in `prev_streamer` so the DXGI output handle stays alive for the next connection. The new pipeline is created while the old one is still running, then the old one is dropped. This is needed because d3d11screencapturesrc's DXGI output for virtual displays disappears once the pipeline that opened it is destroyed.
-- **schtasks backend launch**: Session manager launches backends via `schtasks.exe` with `/IT` (interactive token) instead of `CreateProcessWithLogonW`, because the latter creates a restricted logon session where DXGI enumeration of virtual displays fails.
-- **Per-session input pipes**: Each backend connects to `\\.\pipe\streamio-input-<session_id>`. The session manager reads events from the pipe, translates coordinates to the session's display region, and injects via SendInput (mouse) or VHID (keyboard).
 
 ### Distribution
 
@@ -197,8 +171,6 @@ For development (backend only): `brew install gstreamer gst-plugins-base gst-plu
 - **DXGI output loss on reconnection**: d3d11screencapturesrc can't re-enumerate virtual display HMONITOR after the pipeline that opened it is destroyed. DXGI handover mitigates this but is unreliable after many reconnections. Needs persistent capture pipeline architecture.
 - **Mouse clicks not registering**: SendInput succeeds (no errors) but desktop interactions don't respond. Mouse movement works correctly. Under investigation.
 - **Orphan virtual displays**: Display driver reset doesn't always clean up all virtual displays, causing 3-monitor topology instead of 2.
-- **VHID mouse doesn't work**: VHID DeviceIoControl succeeds but cursor doesn't move. Mouse injection uses SendInput instead. VHID is still used for keyboard only.
-- **Keyboard injection**: Uses VHID — not yet tested end-to-end in multi-session setup.
 
 ## Phase Roadmap
 

@@ -1,110 +1,42 @@
-//! Input forwarding for remote control.
-//!
-//! On Windows with a session manager, input events are forwarded to
-//! a per-session named pipe: `\\.\pipe\streamio-input-<session_id>`.
-//!
-//! On Linux/macOS with a session manager, input events are forwarded to
-//! a per-session Unix domain socket: `/tmp/streamio-input-<session_id>.sock`.
-//!
-//! The session manager handles coordinate translation and input injection.
-//!
-//! Falls back to enigo (direct injection) when no session pipe/socket is
-//! available (standalone/dev mode).
-
+//! Windows injects input in the backend's own interactive session. Never forward
+//! to a SYSTEM pipe or global HID device. Unix uses its per-display socket.
 use std::sync::Mutex;
 use streamio_types::InputEvent;
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Windows implementation — named pipes to session manager
-// ═══════════════════════════════════════════════════════════════════════════════
-
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 pub struct InputController {
-    pipe: Mutex<PipeState>,
+    enigo: Mutex<Option<enigo::Enigo>>,
 }
 
-#[cfg(target_os = "windows")]
-enum PipeState {
-    Connected(std::fs::File),
-    Legacy(std::fs::File),
-    Disconnected { session_id: Option<String> },
-}
-
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 impl InputController {
     pub fn new() -> Self {
         Self::set_dpi_aware();
-
-        let session_id = std::env::var("SESSION_ID").ok();
-
-        if session_id.is_none() {
-            Self::spawn_input_helper();
-        }
-
+        let enigo = enigo::Enigo::new(&enigo::Settings::default())
+            .map_err(|e| tracing::error!("Cannot initialize session-local input: {e}"))
+            .ok();
         Self {
-            pipe: Mutex::new(PipeState::Disconnected { session_id }),
+            enigo: Mutex::new(enigo),
         }
     }
 
-    fn spawn_input_helper() {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-        let candidates = [
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("streamio-service.exe"))),
-            Some(std::path::PathBuf::from(
-                r"C:\Program Files\Streamio\streamio-service.exe",
-            )),
-        ];
-
-        for candidate in candidates.iter().flatten() {
-            if candidate.exists() {
-                match Command::new(candidate)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    Ok(child) => {
-                        tracing::info!(
-                            "Spawned legacy input helper: {} (pid={})",
-                            candidate.display(),
-                            child.id()
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Failed to spawn input helper {}: {}",
-                            candidate.display(),
-                            e
-                        );
-                    }
-                }
-            }
-        }
-        tracing::info!("No input helper found — lock screen input unavailable in dev mode");
+    pub fn handle_event(&self, event: &InputEvent) {
+        self.handle_event_enigo(event);
     }
 
     fn set_dpi_aware() {
         use std::ffi::c_void;
-        type DPI_AWARENESS_CONTEXT = *mut c_void;
-        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DPI_AWARENESS_CONTEXT =
-            -4isize as DPI_AWARENESS_CONTEXT;
+        type DpiAwarenessContext = *mut c_void;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: DpiAwarenessContext =
+            -4isize as DpiAwarenessContext;
 
         #[link(name = "user32")]
         extern "system" {
-            fn SetProcessDpiAwarenessContext(value: DPI_AWARENESS_CONTEXT) -> i32;
+            fn SetProcessDpiAwarenessContext(value: DpiAwarenessContext) -> i32;
         }
 
         unsafe {
-            let result =
-                SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let result = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             if result != 0 {
                 tracing::info!("Set DPI awareness to per-monitor-v2");
             } else {
@@ -112,75 +44,7 @@ impl InputController {
             }
         }
     }
-
-    pub fn handle_event(&self, event: &InputEvent) {
-        self.send_to_pipe(event);
-    }
-
-    fn send_to_pipe(&self, event: &InputEvent) {
-        use std::io::Write;
-
-        let json = match serde_json::to_vec(event) {
-            Ok(j) => j,
-            Err(_) => return,
-        };
-
-        let mut guard = match self.pipe.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-
-        match &mut *guard {
-            PipeState::Connected(ref mut pipe) | PipeState::Legacy(ref mut pipe) => {
-                let len = (json.len() as u32).to_le_bytes();
-                if pipe.write_all(&len).is_ok()
-                    && pipe.write_all(&json).is_ok()
-                    && pipe.flush().is_ok()
-                {
-                    return;
-                }
-                tracing::warn!("Input pipe broken, reconnecting");
-            }
-            PipeState::Disconnected { .. } => {}
-        }
-
-        let session_id = match &*guard {
-            PipeState::Disconnected { session_id } => session_id.clone(),
-            _ => std::env::var("SESSION_ID").ok(),
-        };
-
-        let pipe_name = if let Some(ref sid) = session_id {
-            format!(r"\\.\pipe\streamio-input-{}", sid)
-        } else {
-            r"\\.\pipe\streamio-input".to_string()
-        };
-
-        match std::fs::OpenOptions::new().write(true).open(&pipe_name) {
-            Ok(mut pipe) => {
-                let len = (json.len() as u32).to_le_bytes();
-                if pipe.write_all(&len).is_ok()
-                    && pipe.write_all(&json).is_ok()
-                    && pipe.flush().is_ok()
-                {
-                    tracing::info!("Connected to input pipe: {}", pipe_name);
-                    if session_id.is_some() {
-                        *guard = PipeState::Connected(pipe);
-                    } else {
-                        *guard = PipeState::Legacy(pipe);
-                    }
-                    return;
-                }
-            }
-            Err(_e) => {}
-        }
-
-        *guard = PipeState::Disconnected { session_id };
-    }
 }
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Unix implementation — Unix domain sockets or enigo fallback
-// ═══════════════════════════════════════════════════════════════════════════════
 
 #[cfg(not(target_os = "windows"))]
 pub struct InputController {
@@ -314,7 +178,9 @@ impl InputController {
         *guard = SocketState::Disconnected { session_id };
         false
     }
+}
 
+impl InputController {
     fn handle_event_enigo(&self, event: &InputEvent) {
         use enigo::{Button, Coordinate, Direction, Keyboard, Mouse};
 
@@ -372,7 +238,6 @@ impl InputController {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn map_key(key: &str) -> Option<enigo::Key> {
     match key {
         "Shift" => Some(enigo::Key::Shift),

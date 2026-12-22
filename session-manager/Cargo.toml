@@ -8,7 +8,7 @@ name = "streamio-session-manager"
 path = "src/main.rs"
 
 [dependencies]
-streamio-types = { path = "../types" }
+streamio-types = { path = "../types", features = ["control"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -33,3 +33,10 @@ hostname = "0.4"
 # Unix file locking (Linux/macOS)
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_RemoteDesktop",
+    "Win32_System_Threading", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock",
+] }

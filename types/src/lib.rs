@@ -1,3 +1,10 @@
+pub mod vdi;
+
+/// CI sets this for every binary in a release. Local builds use the crate version.
+pub const VERSION: &str = match option_env!("STREAMIO_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,6 +22,8 @@ pub enum Role {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionClaims {
+    /// Unique browser login, independent of the desktop session.
+    pub jti: Uuid,
     /// OIDC subject (unique user ID)
     pub sub: String,
     pub email: String,

@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Redirect, Response},
 };
-use axum_extra::extract::cookie::{Cookie, SameSite};
+use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
 use openidconnect::{
     core::{CoreClient, CoreProviderMetadata, CoreResponseType},
     reqwest::async_http_client,
@@ -113,6 +113,7 @@ pub struct CallbackParams {
 pub async fn callback_handler(
     State(state): State<AppState>,
     Query(params): Query<CallbackParams>,
+    jar: CookieJar,
 ) -> Response {
     // Retrieve PKCE verifier + nonce from Redis
     let key = format!("pkce:{}", params.state);
@@ -222,7 +223,6 @@ pub async fn callback_handler(
         }
     };
 
-    info!("Login: sub={sub}, email={email}, groups={groups:?}, admin_subs={:?}", state.config.admin_subs);
 
     let is_admin = state.config.admin_subs.contains(&sub)
         || groups.iter().any(|g| state.config.admin_subs.contains(g));
@@ -252,6 +252,17 @@ pub async fn callback_handler(
         }
     };
 
+    // Switching accounts in the same browser invalidates the previous tab's stream.
+    if revoke_previous(&state, &jar).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Ok(login) = state.session.verify(&token) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if crate::session::register(state.redis.clone(), &login).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let is_https = state.config.gateway_origin.starts_with("https");
     let mut cookie_builder = Cookie::build((COOKIE_NAME, token))
         .http_only(true)
@@ -269,8 +280,18 @@ pub async fn callback_handler(
         .into_response()
 }
 
-/// GET /auth/logout — clear session cookie
-pub async fn logout_handler(State(state): State<AppState>) -> Response {
+async fn revoke_previous(state: &AppState, jar: &CookieJar) -> redis::RedisResult<()> {
+    if let Some(login) = jar.get(COOKIE_NAME).and_then(|c| state.session.verify(c.value()).ok()) {
+        crate::session::revoke(state.redis.clone(), &login).await?;
+    }
+    Ok(())
+}
+
+/// GET /auth/logout — invalidate active streams as well as the browser cookie.
+pub async fn logout_handler(State(state): State<AppState>, jar: CookieJar) -> Response {
+    if revoke_previous(&state, &jar).await.is_err() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Logout unavailable, please retry").into_response();
+    }
     let is_https = state.config.gateway_origin.starts_with("https");
     let mut cookie_builder = Cookie::build((COOKIE_NAME, ""))
         .http_only(true)
