@@ -144,33 +144,75 @@ try {
     Start-Group 'saving and access rules'
     $document = New-Site 'gateway'
     $path = $document.Path
+    # Only the parts that decide access count. BU, BA, SY and LS are well-known account aliases.
+    $rules = '(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;LS)'
+    $marked = $rules.Replace('(A;;', '(A;ID;')
+    $plain = ConvertTo-AccessText "O:BAG:BAD:P$rules"
+    Assert ($plain -ceq "D:P$rules") "Access text was $plain"
+    foreach ($same in "O:BAG:SYD:P$rules", "O:SYG:BAD:PAI$rules", "O:BAG:BAD:PARAI$rules", "O:BAG:BAD:P${rules}S:AI",
+        "O:BAG:BAD:P${rules}S:AI(AU;SAFA;FA;;;WD)", "O:BAG:BAD:PAI$marked", "O:BAG:BAD:P$rules(A;ID;FA;;;SY)") {
+        Assert ((ConvertTo-AccessText $same) -ceq $plain) "Reported as a change $same"
+    }
+    foreach ($other in "D:$rules", "D:AI$rules", "D:P$rules(A;;FR;;;BU)", "D:P$rules(D;;FR;;;LS)", "D:P(D;;FR;;;LS)$rules", 'D:P(A;;FA;;;SY)(A;;FA;;;BA)',
+        "D:P$($rules.Replace('FR', 'FA'))", "D:P$($rules.Replace('LS', 'NS'))", 'D:P(A;;FA;;;SY)(A;;FA;;;BA)(D;;FR;;;LS)', 'D:P', '') {
+        Assert ((ConvertTo-AccessText "O:BAG:BA$other") -cne $plain) "Not reported as a change $other"
+    }
+    Assert ((ConvertTo-AccessText 'O:BAG:BAD:P') -cne (ConvertTo-AccessText 'O:BAG:BA')) 'An empty and a missing list look the same'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($owner in 'S-1-5-18', 'S-1-5-32-544', $user.Value) { Assert (Test-SafeOwner $sid $owner) "Owner $owner was reported" }
+    Assert (Test-SafeOwner $sid $sid) 'An unchanged owner was reported'
+    Assert (!(Test-SafeOwner 'S-1-5-32-544' $sid) -and !(Test-SafeOwner $user.Value 'S-1-5-32-545')) 'An untrusted new owner was ignored'
+
     # A new file inherits its rules until the service is installed. Saving it must not report a change.
     $inherited = Get-AccessText $path
+    $raw = (Get-Acl -LiteralPath $path).Sddl
     Save-EnvDocument $document $gateway
-    Assert ((Get-AccessText $path) -ceq $inherited -and $inherited -cmatch 'D:\(') 'Saving changed inherited access rules'
+    $after = (Get-Acl -LiteralPath $path).Sddl
+    # Keep the exact difference in the log. It depends on the account and its elevation.
+    if ($after -cne $raw) { Write-Host "    ignored difference`n      before $raw`n      after  $after" }
+    Assert ((Get-AccessText $path) -ceq $inherited -and $inherited -cmatch '^D:\(') "Saving changed inherited access rules. Before: $raw After: $after"
     # An explicit protected list, like Set-RoleAccess in streamio-service.ps1.
     $acl = Get-Acl -LiteralPath $path
     $acl.SetAccessRuleProtection($true, $false)
-    $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
     foreach ($entry in @($user, 'FullControl'), @([Security.Principal.SecurityIdentifier]::new('S-1-5-18'), 'FullControl'),
         @([Security.Principal.SecurityIdentifier]::new('S-1-5-19'), 'Read')) {
         $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0], $entry[1], 'None', 'None', 'Allow'))
     }
     Set-Acl -LiteralPath $path -AclObject $acl
-    $access = (Get-Acl -LiteralPath $path).Sddl
-    Assert ((Get-AccessText $path) -cmatch 'D:P\(' -and (Get-AccessText $path) -cne $inherited) 'A real access change was ignored'
-    Assert ($access -match 'D:P' -and $access -match ';;;LS\)') "Unexpected test access rules $access"
+    $access = Get-AccessText $path
+    Assert ($access -cne $inherited) "A real access change was ignored. Before: $inherited After: $access"
+    Assert ($access -cmatch '^D:P\(' -and $access -match ';;;LS\)') "Unexpected test access rules $access"
+    # The replacement gets the default owner and group of the saving account, so start from other ones where possible.
+    # Set-Acl would also write the audit list, which needs an elevated account.
+    $acl = [Security.AccessControl.FileSecurity]::new()
+    $acl.SetOwner($user)
+    $acl.SetGroup([Security.Principal.SecurityIdentifier]::new('S-1-1-0'))
+    if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::SetAccessControl([IO.FileInfo]$path, $acl) }
+    else { [IO.File]::SetAccessControl($path, $acl) }
+    $raw = (Get-Acl -LiteralPath $path).Sddl
+    Assert ($raw -cmatch 'G:WD') "Unexpected test group $raw"
+    Assert ((Get-AccessText $path) -ceq $access) "Setting the owner changed the access rules. Before: $access After: $(Get-AccessText $path)"
     Save-EnvDocument $document $gateway
     Assert ((Get-Bytes $path) -ceq [Convert]::ToBase64String((ConvertTo-EnvBytes $document))) 'Saved content differs'
-    Assert ((Get-Acl -LiteralPath $path).Sddl -ceq $access) 'Saving changed the access rules'
+    Assert ((Get-AccessText $path) -ceq $access) "Saving changed the access rules. Before: $access After: $(Get-AccessText $path)"
+    Assert ((Get-Acl -LiteralPath $path).Sddl -cnotmatch 'G:WD') 'The replacement kept the group, so this check proves nothing'
     $saved = Get-Bytes $path
     Set-EnvValue $document 'REDIS_URL' 'https://hidden-host/'
     Assert-Throws { Save-EnvDocument $document $gateway } '^(?!.*hidden).*REDIS_URL' 'Saving invalid settings'
     Assert ((Get-Bytes $path) -ceq $saved) 'Invalid settings reached the file'
     Save-EnvDocument $document $gateway -AllowIncomplete
     Assert ((Get-EnvValue (Read-EnvDocument $path) 'REDIS_URL') -ceq 'https://hidden-host/') 'Incomplete settings were not saved'
-    Assert ((Get-Acl -LiteralPath $path).Sddl -ceq $access) 'The second save changed the access rules'
+    Assert ((Get-AccessText $path) -ceq $access) "The second save changed the access rules. Before: $access After: $(Get-AccessText $path)"
     Set-EnvValue $document 'REDIS_URL' 'redis://127.0.0.1/'
+    # A real change during the replacement must name both states and no setting value.
+    & {
+        $states = [Collections.Generic.Queue[string]]::new([string[]]('D:P(A;;FA;;;SY)', 'D:P(A;;FA;;;WD)'))
+        function Get-AccessText { $states.Dequeue() }
+        try { Save-EnvDocument $document $gateway; $message = '' } catch { $message = $_.Exception.Message }
+        Assert ($message -clike 'The settings were saved, but*Before: O:S-1-*D:P(A;;FA;;;SY) After: O:S-1-*D:P(A;;FA;;;WD)') "Access change message. $message"
+        foreach ($secret in $valid['gateway'].Values) { Assert (!$secret -or $secret.Length -lt 8 -or !$message.Contains($secret)) 'The access message shows a setting value' }
+    }
+    $document = Read-EnvDocument $path
     [IO.File]::AppendAllText($path, "# other editor`n")
     $saved = Get-Bytes $path
     Assert-Throws { Save-EnvDocument $document $gateway } 'changed by another program' 'Saving over another change'

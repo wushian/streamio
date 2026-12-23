@@ -187,9 +187,38 @@ function Assert-EnvUnchanged($Document) {
     }
 }
 
-function Get-AccessText([string]$Path) {
-    # Windows may set the auto-inherit marker on replacement. It grants nothing, so ignore only that.
-    (Get-Acl -LiteralPath $Path).Sddl -creplace 'D:(P?)(?:AR)?(?:AI)?\(', 'D:$1('
+function ConvertTo-AccessText([string]$Sddl) {
+    # Only what decides access: the protected flag and the allow and deny rules in order.
+    # The primary group, the audit list and the inheritance markers grant nothing, and a replacement may change them.
+    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($Sddl)
+    $rules = $descriptor.DiscretionaryAcl
+    if ($null -eq $rules) { return 'D:NO_ACCESS_CONTROL' }
+    $seen = @{}
+    for ($i = 0; $i -lt $rules.Count; $i++) {
+        $rule = $rules[$i]
+        $rule.AceFlags = [Security.AccessControl.AceFlags]([int]$rule.AceFlags -band 0xEF) # without Inherited
+        $bytes = [byte[]]::new($rule.BinaryLength)
+        $rule.GetBinaryForm($bytes, 0)
+        $id = [Convert]::ToBase64String($bytes)
+        # The first match decides, so a later copy of the same rule has no effect.
+        if ($seen.ContainsKey($id)) { $rules.RemoveAce($i); $i-- } else { $seen[$id] = $true }
+    }
+    # Clear DiscretionaryAclAutoInheritRequired and DiscretionaryAclAutoInherited.
+    $descriptor.SetFlags([Security.AccessControl.ControlFlags]([int]$descriptor.ControlFlags -band 0xFAFF))
+    $descriptor.GetSddlForm([Security.AccessControl.AccessControlSections]::Access)
+}
+
+function Get-AccessText([string]$Path) { ConvertTo-AccessText (Get-Acl -LiteralPath $Path).Sddl }
+
+function Get-OwnerSid([string]$Path) {
+    (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value
+}
+
+function Test-SafeOwner([string]$Before, [string]$After) {
+    # The replacement belongs to whoever saves it, often Administrators instead of a user.
+    # Accept the same owners as Assert-PrivatePath in streamio-service.ps1.
+    $After -ceq $Before -or
+        $After -cin 'S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
 
 function Save-EnvDocument($Document, [string]$Exe, [switch]$AllowIncomplete) {
@@ -204,14 +233,19 @@ function Save-EnvDocument($Document, [string]$Exe, [switch]$AllowIncomplete) {
         [IO.File]::WriteAllBytes($candidate, $bytes)
         Assert-EnvUnchanged $Document
         $access = Get-AccessText $Document.Path
-        # Replace keeps the access rules of the existing file. Moving or copying over it does not.
+        $owner = Get-OwnerSid $Document.Path
+        # Replace keeps the access rules of the existing file, but not its owner or group.
+        # Moving or copying over it keeps none of them.
         [IO.File]::Replace($candidate, $Document.Path, [NullString]::Value)
     } finally { [IO.File]::Delete($candidate) }
     if (!(Test-SameBytes ([IO.File]::ReadAllBytes($Document.Path)) $bytes)) {
         throw "$($Document.Path) does not contain the saved settings. Reload it and check."
     }
-    if ((Get-AccessText $Document.Path) -cne $access) {
-        throw "The settings were saved, but the owner or access rules of $($Document.Path) changed. Run install-service.cmd to restore them."
+    $newAccess = Get-AccessText $Document.Path
+    $newOwner = Get-OwnerSid $Document.Path
+    if ($newAccess -cne $access -or !(Test-SafeOwner $owner $newOwner)) {
+        # Account identifiers and access rules only. No setting value belongs in this message.
+        throw "The settings were saved, but the owner or access rules of $($Document.Path) changed. Run install-service.cmd to restore them. Before: O:$owner $access After: O:$newOwner $newAccess"
     }
     $Document.Bytes = $bytes
 }
