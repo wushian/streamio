@@ -7,3 +7,5 @@ gst-registry.bin
 service.env
 /deploy/windows/nssm.exe
 /deploy/windows/logs/
+/setup/**/bin/
+/setup/**/obj/

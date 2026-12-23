@@ -1,0 +1,19 @@
+<UserControl x:Class="StreamioSetup.Window.RoleRow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="clr-namespace:StreamioSetup.Window">
+  <Border Style="{DynamicResource Card}">
+    <DockPanel>
+      <DockPanel DockPanel.Dock="Top">
+        <local:Chip x:Name="StateChip" DockPanel.Dock="Right" Margin="8,0,0,0"/>
+        <TextBlock x:Name="TitleText" Style="{DynamicResource CardTitle}"/>
+      </DockPanel>
+      <TextBlock x:Name="StateText" DockPanel.Dock="Top" Style="{DynamicResource Secondary}" Margin="0,12"/>
+      <WrapPanel x:Name="ButtonPanel" VerticalAlignment="Bottom" Margin="0,0,-8,-4">
+        <Button x:Name="StartButton" Tag="start"/>
+        <Button x:Name="RestartButton" Tag="restart"/>
+        <Button x:Name="StopButton" Tag="stop"/>
+        <Button x:Name="CheckButton" Tag="check"/>
+        <Button x:Name="InstallButton" Tag="install"/>
+      </WrapPanel>
+    </DockPanel>
+  </Border>
+</UserControl>

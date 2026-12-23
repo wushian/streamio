@@ -19,7 +19,7 @@ Browser → OIDC gateway → signed request → LocalSystem session manager
 
 ## Release packages
 
-The GitHub Actions **Release** workflow builds and tests the Windows desktop, gateway and session manager together. Each Windows ZIP has all three executables at the root, the GStreamer runtime and plugins, licenses and this guide. Use an administrator-owned installation directory. The ZIP excludes local settings and credentials. Configure the service environments separately and keep them outside the extracted folder. The Windows bundle includes the runtime, so a separate GStreamer installation is only needed for source builds.
+The GitHub Actions **Release** workflow builds and tests the Windows desktop, gateway and session manager together. Each Windows ZIP has four executables at the root (backend, gateway, session manager and `streamio-setup.exe`), the GStreamer runtime and plugins, licenses and this guide. Use an administrator-owned installation directory. The ZIP excludes local settings and credentials. Configure the service environments separately and keep them outside the extracted folder. The Windows bundle includes the runtime, so a separate GStreamer installation is only needed for source builds.
 
 Linux x86-64 and macOS arm64 tarballs contain the standalone streaming backend. Configure Apple Developer ID credentials in the `dev` environment for distribution signing. Without them, the macOS build uses an ad hoc signature. Manual builds always use the ad hoc signature.
 
@@ -47,13 +47,13 @@ Linux x86-64 and macOS arm64 tarballs contain the standalone streaming backend. 
 
 ### Windows services and foreground diagnostics
 
-Use the Windows ZIP containing `nssm.exe` and the deployment scripts (added after v0.1.0). Verify its checksum, then extract the entire archive to a dedicated administrator-owned directory such as `%ProgramFiles%\Streamio`. Standard users need read and execute access to the runtime. Only administrators and SYSTEM should be able to change the installation. Keep the NSSM executable, scripts, executables and `lib` together. The included NSSM 2.24 win64 works offline. `get-nssm.cmd` verifies the existing binary or downloads the pinned official archive if the binary is absent.
+Use the Windows ZIP containing `nssm.exe` and the deployment scripts (added after v0.1.0). Verify its checksum, then extract the entire archive to a dedicated administrator-owned directory such as `%ProgramFiles%\Streamio`. Standard users need read and execute access to the runtime. Only administrators and SYSTEM should be able to change the installation. Keep the NSSM executable, scripts, executables, DLLs and `lib` together. `streamio-setup.exe` includes the .NET runtime, but its setup window needs the `*_cor3.dll` files beside it. The included NSSM 2.24 win64 works offline. `get-nssm.cmd` verifies the existing binary or downloads the pinned official archive if the binary is absent.
 
 #### Setup entry points
 
-Two entry points check, install and start the services. Both read and write the same `service-config.cmd` and `%ProgramData%\Streamio\<role>\service.env`, so you can switch between them at any time.
+Two entry points check, install and start the services. Both use `streamio-setup.exe` and read and write the same `service-config.cmd` and `%ProgramData%\Streamio\<role>\service.env`, so you can switch between them at any time.
 
-- `streamio-ui.cmd` opens a setup window. It asks for elevation and needs a Windows desktop. Use the command line on Server Core.
+- `streamio-ui.cmd` opens a setup window. It asks for elevation and needs a Windows desktop. Use the command line on Server Core. `streamio-ui-legacy.cmd` opens the earlier PowerShell version of the same window as a fallback.
 - `start-streamio.cmd` does the same work on the command line. It asks for elevation when started interactively.
 
 ```bat
@@ -65,13 +65,15 @@ start-streamio.cmd check json
 
 Without a role, `start-streamio.cmd` handles the roles in `STREAMIO_ROLES` from `service-config.cmd`. On a split deployment, set that value or pass `gateway` or `manager`. The first run creates any missing `service.env` and stops so that you can fill it in. Run it again to install and start the services. Healthy services are left alone, so repeating it is safe. `check` changes nothing, and `check json` also prints a `STREAMIO-REPORT` line for automation. With `STREAMIO_NO_PAUSE=1` the script never pauses or asks for elevation, so start it from an elevated process.
 
+The `.cmd` files are the supported entry points. `streamio-setup.exe` is a Windows GUI program, so PowerShell waits for it and receives its output only in a pipeline, for example `.\streamio-setup.exe --version | Out-String`. `--self-test` builds the setup window without showing it or starting anything.
+
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The services are running, or every check passed |
 | 1 | An error occurred, or a check failed |
 | 2 | Settings need to be filled in or corrected before the next run |
 
-The entry points do not install PostgreSQL or Redis. To start existing local services first, list their Windows service names in `STREAMIO_DEPENDENCY_SERVICES`, separated by one space. Startup types are never changed. `start-streamio.cmd` never opens the firewall. Use the Firewall tab or `add-firewall-rule.cmd`. A running service keeps its old settings until you restart it after editing `service.env`.
+The entry points do not install PostgreSQL or Redis. To start existing local services first, list their Windows service names in `STREAMIO_DEPENDENCY_SERVICES`, separated by one space. Startup types are never changed. `start-streamio.cmd` never opens the firewall. Use the Firewall page of the setup window or `add-firewall-rule.cmd`. A running service keeps its old settings until you restart it after editing `service.env`.
 
 The setup window validates `service.env` with the installed program before replacing it, and keeps comments, untouched lines and access permissions. Unfinished settings can be saved only while the service is not installed. In `service-config.cmd` it accepts only known settings with a restricted set of values.
 
@@ -185,6 +187,7 @@ sudo apt install -y \
 - Install [GStreamer MSVC x86_64](https://gstreamer.freedesktop.org/download/) to `C:\gstreamer\1.0\msvc_x86_64\`
 - Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with C++ workload
 - Install [Windows Driver Kit (WDK)](https://learn.microsoft.com/en-us/windows-hardware/drivers/download-the-wdk) for building drivers
+- Install the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) for building the setup program
 
 ### Build
 
@@ -198,6 +201,15 @@ cargo build --release -p streamio-gateway            # gateway
 cargo build --release -p streamio-session-manager    # session manager
 cargo build --release -p display-ctl                 # virtual display CLI
 ```
+
+### Build the setup program (Windows only)
+
+```powershell
+dotnet test setup/StreamioSetup.slnx -c Release
+dotnet publish setup/StreamioSetup -p:PublishProfile=release -o dist/setup
+```
+
+Copy everything in `dist/setup` and `deploy/windows` beside the Rust executables. One test compares the settings with the gateway and session manager in `target/release` and is skipped until they are built.
 
 ### Build Drivers (Windows only)
 
@@ -368,6 +380,10 @@ streamio/
 │       ├── windows.rs          # Windows session admission and lifecycle
 │       ├── windows_process.rs  # WTS token validation, process and job management
 │       └── api.rs              # Unix session handlers
+├── setup/                      # .NET 10 Windows setup program (streamio-setup.exe)
+│   ├── StreamioSetup.Core/     # Settings, checks, services and firewall
+│   ├── StreamioSetup/          # Command line entry and WPF window
+│   └── StreamioSetup.Tests/    # xUnit tests
 ├── types/                      # Shared types (InputEvent, SignalingMessage, etc.)
 ├── display-ctl/                # CLI for virtual display management
 ├── service/                    # Legacy input helper (being replaced by session-manager)
@@ -377,7 +393,7 @@ streamio/
 ├── client/
 │   ├── screen.html             # Browser streaming UI
 │   └── admin.html              # Admin panel UI
-├── deploy/                     # Kubernetes manifests
+├── deploy/                     # Kubernetes manifests, Windows deployment scripts (windows/)
 ├── docker-compose.yml          # Local dev environment
 └── bundle.sh                   # macOS/Linux self-contained bundle script
 ```

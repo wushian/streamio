@@ -171,7 +171,7 @@ try {
     # Keep the exact difference in the log. It depends on the account and its elevation.
     if ($after -cne $raw) { Write-Host "    ignored difference`n      before $raw`n      after  $after" }
     Assert ((Get-AccessText $path) -ceq $inherited -and $inherited -cmatch '^D:\(') "Saving changed inherited access rules. Before: $raw After: $after"
-    # An explicit protected list, like Set-RoleAccess in streamio-service.ps1.
+    # An explicit protected list, like the setup program creates.
     $acl = Get-Acl -LiteralPath $path
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($entry in @($user, 'FullControl'), @([Security.Principal.SecurityIdentifier]::new('S-1-5-18'), 'FullControl'),

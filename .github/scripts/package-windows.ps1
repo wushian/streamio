@@ -1,8 +1,9 @@
-# Run after cargo build --release. Package only known binaries and runtime files.
+# Run after cargo build --release and dotnet publish of setup/StreamioSetup. Package only known binaries and runtime files.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$')][string]$Version,
     [Parameter(Mandatory)][string]$GstRoot,
+    [Parameter(Mandatory)][string]$SetupDir,
     [string]$ReleaseDir = 'target/release',
     [string]$OutputDir = 'dist',
     [string]$NssmPath
@@ -18,6 +19,13 @@ $programs = 'streamio', 'streamio-gateway', 'streamio-session-manager'
 foreach ($program in $programs) {
     Copy-Item -LiteralPath (Join-Path $ReleaseDir "$program.exe") -Destination $stage
 }
+# The setup program needs the native WPF libraries beside it. Anything else in its publish directory is a mistake.
+$setup = @(Get-ChildItem -LiteralPath $SetupDir | Select-Object -ExpandProperty Name)
+if ('streamio-setup.exe' -notin $setup) { throw "Missing streamio-setup.exe in $SetupDir" }
+foreach ($file in $setup) {
+    if ($file -ne 'streamio-setup.exe' -and $file -notmatch '^[a-z0-9_]+_cor3\.dll$') { throw "Unexpected setup file $file" }
+    Copy-Item -LiteralPath (Join-Path $SetupDir $file) -Destination $stage
+}
 foreach ($file in 'README.md','LICENSE','COPYING') {
     Copy-Item -LiteralPath $file -Destination $stage
 }
@@ -25,8 +33,9 @@ foreach ($file in 'README.md','LICENSE','COPYING') {
 $deploy = @(
     'install-service.cmd', 'uninstall-service.cmd', 'service-config.cmd', 'service-control.cmd',
     'run-console.cmd', 'add-firewall-rule.cmd', 'remove-firewall-rule.cmd',
-    'start-streamio.cmd', 'streamio-config.ps1', 'streamio-ui.cmd', 'streamio-ui.ps1',
-    'streamio-service.ps1', 'get-nssm.cmd', 'get-nssm.ps1', 'gateway.env.example', 'manager.env.example'
+    'start-streamio.cmd', 'streamio-config.ps1', 'streamio-ui.cmd',
+    'streamio-ui-legacy.cmd', 'streamio-ui.ps1',
+    'get-nssm.cmd', 'gateway.env.example', 'manager.env.example'
 )
 foreach ($file in $deploy) {
     $source = Join-Path 'deploy/windows' $file
@@ -39,7 +48,10 @@ foreach ($file in $deploy) {
     }
     Copy-Item -LiteralPath $source -Destination $stage
 }
-& ./deploy/windows/get-nssm.ps1 -Directory $stage -Source $NssmPath
+$nssmOptions = @('--directory', $stage)
+if ($NssmPath) { $nssmOptions += '--source', (Resolve-Path -LiteralPath $NssmPath).Path }
+# PowerShell waits for a GUI-subsystem program, and sees its output, only in a pipeline. An assignment is not enough.
+& (Join-Path $stage 'streamio-setup.exe') nssm @nssmOptions | Out-Host
 Get-ChildItem -LiteralPath (Join-Path $GstRoot 'bin') -Filter '*.dll' -File |
     Copy-Item -Destination $stage
 # Keep the scanner beside its DLLs. setup_bundled_gstreamer selects this path on Windows.
@@ -65,7 +77,7 @@ $zip = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
     $entries = $zip.Entries.FullName -replace '\\','/'
     $expected = @('LICENSE','COPYING','README.md','gst-plugin-scanner.exe','gstreamer-1.0-0.dll')
-    $expected += $deploy + 'nssm.exe'
+    $expected += $deploy + $setup + 'nssm.exe'
     $expected += $programs | ForEach-Object { "$_.exe" }
     $expected += $required | ForEach-Object { "lib/gstreamer-1.0/gst$_.dll" }
     foreach ($path in $expected) {
@@ -85,13 +97,17 @@ $check = Join-Path $work.FullName 'verify'
 $oldPath = $env:PATH
 try {
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-    foreach ($program in $programs) {
-        $reported = & (Join-Path $check "$program.exe") --version
-        if ($LASTEXITCODE -ne 0 -or "$reported" -ne "$program $Version") {
+    foreach ($program in $programs + 'streamio-setup') {
+        $reported = (& (Join-Path $check "$program.exe") --version | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or $reported -ne "$program $Version") {
             throw "$program version check failed ($reported)"
         }
         Write-Host $reported
     }
+    # This also loads the native WPF libraries beside the program.
+    $selfTest = (& (Join-Path $check 'streamio-setup.exe') --self-test | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $selfTest -ne 'UI self-test OK') { throw "streamio-setup self-test failed ($selfTest)" }
+    Write-Host "streamio-setup $selfTest"
 } finally { $env:PATH = $oldPath }
 & "$PSScriptRoot/test-windows-deploy.ps1" -Directory $check -Version $Version
 & "$PSScriptRoot/test-windows-config.ps1" -Directory $check

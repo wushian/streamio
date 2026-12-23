@@ -18,6 +18,10 @@ gateway/                # auth gateway, routing, admin panel, KubeVirt provision
 session-manager/        # Windows service — orchestrates displays, accounts, backends, input routing
 service/                # legacy input helper (streamio-service.exe) — being replaced by session-manager
 display-ctl/            # CLI tool to create/remove virtual displays via IddCx driver
+setup/                  # .NET 10 Windows setup program, streamio-setup.exe (not part of the Cargo workspace)
+  StreamioSetup.Core/   # settings, readiness checks, services, firewall, NSSM
+  StreamioSetup/        # command line entry (Program.cs) and WPF window (Window/)
+  StreamioSetup.Tests/  # xUnit tests
 driver/
   vhid/                 # KMDF VHF virtual HID driver (keyboard injection)
   display/              # IddCx UMDF2 virtual display driver
@@ -26,6 +30,7 @@ client/
   admin.html            # admin panel UI (embedded by gateway at compile time)
 gateway/migrations/     # PostgreSQL schema (001_init.sql, 002_vm_columns.sql)
 deploy/                 # Kubernetes/KubeVirt RBAC and base image manifests
+  windows/              # .cmd entry points that call streamio-setup.exe, PowerShell fallback window
 docker-compose.yml      # local dev: gateway + backend + postgres + redis
 ```
 
@@ -60,9 +65,17 @@ docker compose up
 
 Run `cargo test -p streamio-session-manager -p streamio-types -p streamio-gateway` on Windows.
 
+```powershell
+# Windows setup program (.NET 10 SDK)
+dotnet test setup/StreamioSetup.slnx
+dotnet publish setup/StreamioSetup -p:PublishProfile=release -o dist/setup
+```
+
+`streamio-setup.exe` is a GUI-subsystem program: pipe it in PowerShell (`| Out-String`) to wait for it and read its output. The window runs every action through the `.cmd` files and reads settings only through `StreamioSetup.Core`. Keep WPF types off the command line path. `streamio-ui-legacy.cmd`, `streamio-ui.ps1` and `streamio-config.ps1` are the PowerShell fallback and need the same change when a setting is added.
+
 ## Releasing
 
-The Release workflow builds a Windows ZIP with the backend, session manager and gateway, plus standalone Linux and macOS tarballs. Manual dispatch produces artifacts only. A version tag publishes the three archives and SHA256SUMS after all jobs pass. See README.md for signing and deployment.
+The Release workflow builds a Windows ZIP with the backend, session manager, gateway and setup program, plus standalone Linux and macOS tarballs. Manual dispatch produces artifacts only. A version tag publishes the three archives and SHA256SUMS after all jobs pass. See README.md for signing and deployment.
 
 ## Environment Variables
 

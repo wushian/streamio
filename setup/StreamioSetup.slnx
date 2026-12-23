@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="StreamioSetup.Core/StreamioSetup.Core.csproj" />
+  <Project Path="StreamioSetup.Tests/StreamioSetup.Tests.csproj" />
+  <Project Path="StreamioSetup/StreamioSetup.csproj" />
+</Solution>

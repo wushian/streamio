@@ -216,7 +216,7 @@ function Get-OwnerSid([string]$Path) {
 
 function Test-SafeOwner([string]$Before, [string]$After) {
     # The replacement belongs to whoever saves it, often Administrators instead of a user.
-    # Accept the same owners as Assert-PrivatePath in streamio-service.ps1.
+    # Accept the same owners as the checks before an installation, PathGuard in setup/StreamioSetup.Core.
     $After -ceq $Before -or
         $After -cin 'S-1-5-18', 'S-1-5-32-544', [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
