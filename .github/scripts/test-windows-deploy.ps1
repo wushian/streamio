@@ -17,6 +17,7 @@ function Test-Batch([string]$Command, [int]$Code, [string]$Pattern) {
     if ($LASTEXITCODE -ne $Code -or $output -notmatch $Pattern) {
         throw "$Command expected $Code and $Pattern, received $LASTEXITCODE $output"
     }
+    $script:lastOutput = $output
     $global:LASTEXITCODE = 0
     Write-Host "PASS $Command"
 }
@@ -45,6 +46,10 @@ try {
     Test-Batch 'add-firewall-rule.cmd 9001' 1 'private'
     Test-Batch 'add-firewall-rule.cmd 8080 0.0.0.0/0' 1 'gateway IPv4'
     Test-Batch 'install-service.cmd local' 1 'console-only'
+    # Only argument errors are safe here. A CI runner is an administrator on a real machine.
+    Test-Batch 'start-streamio.cmd local' 1 'start-streamio.cmd \[check'
+    Test-Batch 'start-streamio.cmd gateway bogus' 1 'start-streamio.cmd \[check'
+    Test-Batch 'start-streamio.cmd check json local' 1 'start-streamio.cmd \[check'
 
     $live = Join-Path $lab 'live'
     New-Item -ItemType Directory -Path $live | Out-Null
@@ -124,12 +129,19 @@ public class Stub {
     $hooks = @'
 function Assert-Administrator {}
 function Assert-OwnedService {}
-function Assert-InstalledSettings {}
+function Assert-InstalledSettings { if (Test-Path -LiteralPath "$root\drift") { throw 'Service settings changed.' } }
 function Assert-PrivatePath {}
 function Set-RoleAccess {}
 function Confirm-RoleHealth {}
 function Start-Sleep {}
 function Get-RoleStatus { (Get-Content -LiteralPath "$root\state" -Raw).Trim() }
+function Test-TcpEndpoint { !(Test-Path -LiteralPath "$root\deps-down") }
+function Test-LocalEndpoint { Test-Path -LiteralPath "$root\healthy" }
+function Get-ServiceState($ServiceName) {
+    if ($ServiceName -like 'Streamio*') { return (Get-Content -LiteralPath "$root\state" -Raw).Trim() }
+    if ((Get-Content -LiteralPath "$root\calls.log" -Raw) -match "test-sc <start> <$ServiceName>") { return 'Running' }
+    (Get-Content -LiteralPath "$root\dep-state" -Raw).Trim()
+}
 '@
     $point = 'Set-Location -LiteralPath $root'
     if (!$body.Contains($point) -or !$body.Contains('test-netsh.exe') -or !$body.Contains('test-sc.exe') -or $body.Contains('$system\netsh.exe') -or $body.Contains('$system\sc.exe')) {
@@ -197,6 +209,89 @@ function Get-RoleStatus { (Get-Content -LiteralPath "$root\state" -Raw).Trim() }
             throw 'Service start attempted on an occupied port.'
         }
     } finally { $socket.Stop() }
+
+    # The one-command entry point, against the same stubs and a new data directory.
+    New-Item -ItemType Directory -Path "$lab\lib\gstreamer-1.0" -Force | Out-Null
+    $up = Join-Path $lab 'up'
+    function Set-UpConfig([int]$Port, [string]$Roles = 'gateway manager', [string]$Services = '') {
+        Set-TestPorts $Port
+        $text = (Get-Content -LiteralPath '.\service-config.cmd' -Raw).Replace($site,$up).
+            Replace('STREAMIO_ROLES=gateway manager', "STREAMIO_ROLES=$Roles").
+            Replace('STREAMIO_DEPENDENCY_SERVICES=', "STREAMIO_DEPENDENCY_SERVICES=$Services")
+        Set-Content -LiteralPath '.\service-config.cmd' -Value $text -Encoding Ascii
+    }
+    # Run one case from a clean call log. $Present must appear in this order. $Absent must not appear.
+    function Test-Up([string]$Command, [string]$State, [int]$Code, [string]$Pattern, [string[]]$Present, [string[]]$Absent) {
+        Set-Content -LiteralPath '.\state' -Value $State
+        Set-Content -LiteralPath '.\calls.log' -Value ''
+        Test-Batch $Command $Code $Pattern
+        $calls = Get-Content -LiteralPath '.\calls.log' -Raw
+        $from = 0
+        foreach ($text in $Present) {
+            $at = $calls.IndexOf($text, $from, [StringComparison]::Ordinal)
+            if ($at -lt 0) { throw "$Command did not call $text in order. $calls" }
+            $from = $at + $text.Length
+        }
+        foreach ($text in $Absent) {
+            if ($calls.Contains($text)) { throw "$Command must not call $text. $calls" }
+        }
+        if ($calls -match 'JWT_SECRET|VDI_SECRET|WINDOWS_USERS|OIDC_CLIENT_SECRET|DATABASE_URL|secret-pass') {
+            throw "Secret-bearing arguments from $Command."
+        }
+        if ($script:lastOutput.Contains('secret-pass')) { throw "$Command printed a setting value." }
+    }
+    $changes = 'nssm <install>','nssm <start>','nssm <stop>','nssm <remove>','nssm <set>'
+
+    Set-UpConfig $port
+    Test-Up 'start-streamio.cmd' 'Missing' 2 'ACTION REQUIRED' @() $changes
+    foreach ($role in 'gateway','manager') {
+        if (!(Test-Path -LiteralPath "$up\$role\service.env" -PathType Leaf)) { throw "No $role template was created." }
+    }
+    Test-Up 'start-streamio.cmd' 'Missing' 0 'StreamioSessionManager - ' @(
+        'nssm <install> <StreamioGateway>', 'nssm <start> <StreamioGateway>',
+        'nssm <install> <StreamioSessionManager>', 'nssm <start> <StreamioSessionManager>') @()
+    Test-Up 'start-streamio.cmd' 'Running' 0 'already running' @() $changes
+    Test-Up 'start-streamio.cmd gateway' 'Stopped' 0 'StreamioGateway - ' @('nssm <start> <StreamioGateway>') @('nssm <install>','StreamioSessionManager')
+    New-Item -ItemType File -Path '.\drift' | Out-Null
+    Test-Up 'start-streamio.cmd manager' 'Running' 0 'Installed StreamioSessionManager' @(
+        'nssm <remove> <StreamioSessionManager> <confirm>', 'nssm <install> <StreamioSessionManager>') @('StreamioGateway')
+    Remove-Item -LiteralPath '.\drift'
+
+    $gatewayEnv = (Get-Content -LiteralPath "$up\gateway\service.env" -Raw) -replace '(?m)^DATABASE_URL=[^\r\n]*', 'DATABASE_URL=postgres://user:secret-pass@db.example.invalid:5433/test'
+    Set-Content -LiteralPath "$up\gateway\service.env" -Value $gatewayEnv -Encoding utf8
+    New-Item -ItemType File -Path '.\deps-down' | Out-Null
+    Test-Up 'start-streamio.cmd gateway' 'Stopped' 1 'PostgreSQL db\.example\.invalid:5433' @() @('nssm <')
+    Remove-Item -LiteralPath '.\deps-down'
+
+    Set-UpConfig $port 'manager'
+    Test-Up 'start-streamio.cmd' 'Stopped' 0 'StreamioSessionManager - ' @('nssm <start> <StreamioSessionManager>') @('StreamioGateway')
+    $socket.Start()
+    try {
+        Set-UpConfig $socket.LocalEndpoint.Port
+        Test-Up 'start-streamio.cmd gateway' 'Missing' 1 'in use by PID' @() @('nssm <install>','nssm <start>')
+    } finally { $socket.Stop() }
+
+    Set-UpConfig $port 'gateway manager' 'DepSvc'
+    Set-Content -LiteralPath '.\dep-state' -Value 'Stopped'
+    Test-Up 'start-streamio.cmd gateway' 'Stopped' 0 'Starting DepSvc' @('test-sc <start> <DepSvc>','nssm <start> <StreamioGateway>') @()
+    Set-Content -LiteralPath '.\dep-state' -Value 'Disabled'
+    Test-Up 'start-streamio.cmd gateway' 'Stopped' 1 'DepSvc' @() @('test-sc <start>','nssm <start>')
+
+    Set-UpConfig $port
+    New-Item -ItemType File -Path '.\healthy' | Out-Null
+    Test-Up 'start-streamio.cmd check json' 'Running' 0 'STREAMIO-REPORT ' @() $changes
+    $last = $script:lastOutput.TrimEnd().Split([char]10)[-1].Trim()
+    if (!$last.StartsWith('STREAMIO-REPORT ', [StringComparison]::Ordinal)) { throw "The report is not the last line. $last" }
+    if ($script:lastOutput -match '[^\x00-\x7F]') { throw 'The report is not plain ASCII.' }
+    $report = $last.Substring(16) | ConvertFrom-Json
+    if ($report.version -ne 1 -or @($report.roles).Count -ne 2 -or @($report.roles | Where-Object status -ne 'Running').Count -or
+        $report.settings.GATEWAY_PORT -ne "$port" -or !@($report.checks).Count -or !@($report.roles[0].checks).Count) {
+        throw "Unexpected report. $last"
+    }
+    New-Item -ItemType File -Path '.\deps-down' | Out-Null
+    Test-Up 'start-streamio.cmd check gateway' 'Running' 1 '\[fail\] gateway dependency - PostgreSQL' @() $changes
+    Test-Up 'start-streamio.cmd check manager' 'Running' 0 "\[warn\] manager dependency - Gateway 127\.0\.0\.1:$port " @() $changes
+    Write-Host 'PASS start-streamio.cmd setup, order, drift, dependencies, split roles, occupied port and read-only report'
     Write-Host 'PASS isolated NSSM and firewall stubs, argument boundaries, occupied port guards'
 } finally {
     Set-Location -LiteralPath $original.Path

@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $nssm = Join-Path $root 'nssm.exe'
 $system = Join-Path $env:SystemRoot 'System32'
+. (Join-Path $root 'streamio-config.ps1')
 
 function Assert-Administrator {
     $user = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -90,12 +91,20 @@ function Update-Firewall([string]$Role, [string]$Remote, [string]$Port, [bool]$R
     }
 }
 
-function Get-RoleStatus {
-    try { (Get-Service -Name $name -ErrorAction Stop).Status.ToString() }
+function Get-ServiceState([string]$ServiceName) {
+    try { $service = Get-Service -Name $ServiceName -ErrorAction Stop }
     catch {
         if ($_.FullyQualifiedErrorId -like 'NoServiceFoundForGivenName*') { return 'Missing' }
         throw
     }
+    $status = $service.Status.ToString()
+    if ($status -eq 'Stopped' -and $service.StartType -eq 'Disabled') { return 'Disabled' }
+    $status
+}
+
+function Get-RoleStatus {
+    $status = Get-ServiceState $name
+    if ($status -eq 'Disabled') { 'Stopped' } else { $status }
 }
 
 function Assert-OwnedService {
@@ -296,6 +305,258 @@ function Confirm-RoleHealth {
     throw "$name is not healthy on TCP $port. Check $logs\service-stderr.log and service-stdout.log."
 }
 
+function Set-RoleContext([string]$Role) {
+    # The other functions read these script variables. A plain assignment here would stay local.
+    $script:role = $Role
+    if ($role -eq 'manager') {
+        $script:name = 'StreamioSessionManager'
+        $script:display = 'Streamio Session Manager'
+        $script:exe = Join-Path $root 'streamio-session-manager.exe'
+        $script:port = Confirm-Port $env:SESSION_MANAGER_PORT
+        $env:BACKEND_PATH = Join-Path $root 'streamio.exe'
+        $script:healthPath = '/api/sessions'
+        $script:expectedStatus = 401
+    } elseif ($role -eq 'gateway') {
+        $script:name = 'StreamioGateway'
+        $script:display = 'Streamio Gateway'
+        $script:exe = Join-Path $root 'streamio-gateway.exe'
+        $script:port = Confirm-Port $env:GATEWAY_PORT
+        $script:healthPath = '/healthz'
+        $script:expectedStatus = 200
+    } else {
+        if ($action -ne 'console') { throw 'Local desktop mode is console-only.' }
+        $script:exe = Join-Path $root 'streamio.exe'
+        $script:port = Confirm-Port $env:STREAMIO_LOCAL_PORT
+    }
+    $script:data = Join-Path $env:STREAMIO_DATA $role
+    $script:config = Join-Path $data 'service.env'
+    $script:logs = Join-Path $data 'logs'
+    $env:STREAMIO_CONFIG_FILE = $config
+}
+
+function Show-RoleLogs([int]$Tail = 60) {
+    foreach ($log in 'service-stderr.log','service-stdout.log') {
+        Write-Host "$logs\$log"
+        if (Test-Path -LiteralPath "$logs\$log") { Get-Content -LiteralPath "$logs\$log" -Tail $Tail }
+    }
+}
+
+function Get-RequestedRoles($Values) {
+    $usage = 'Usage: start-streamio.cmd [check [json]] [gateway] [manager]'
+    $names = @($Values)
+    if (!$names.Count -and $env:STREAMIO_ROLES) {
+        $names = @($env:STREAMIO_ROLES.Split(' ', [StringSplitOptions]::RemoveEmptyEntries))
+        $usage += '. Check STREAMIO_ROLES in service-config.cmd.'
+    }
+    if (!$names.Count) { $names = 'gateway','manager' }
+    if (@($names | Where-Object { $_ -notin 'gateway','manager' }).Count -or
+        @($names | Sort-Object -Unique).Count -ne $names.Count) { throw $usage }
+    'gateway','manager' | Where-Object { $_ -in $names }
+}
+
+# Readiness checks never throw and never change anything. Their text must not contain a setting value.
+function New-Check([string]$Id, [string]$State, [string]$Text) {
+    [pscustomobject]@{ Id = $Id; State = $State; Text = ($Text -replace '\s+', ' ').Trim() }
+}
+
+function Test-InstallPath {
+    try { Assert-PrivatePath $root; New-Check 'install-path' 'ok' $root }
+    catch { New-Check 'install-path' 'fail' $_.Exception.Message }
+}
+
+function Test-NssmFile {
+    if (!(Test-Path -LiteralPath $nssm -PathType Leaf)) {
+        return New-Check 'nssm' 'fail' 'Missing nssm.exe. start-streamio.cmd downloads it.'
+    }
+    try { & "$root\get-nssm.ps1" 6>$null | Out-Null; New-Check 'nssm' 'ok' 'Verified nssm.exe' }
+    catch { New-Check 'nssm' 'fail' $_.Exception.Message }
+}
+
+function Get-DependencyServiceNames {
+    $names = "$env:STREAMIO_DEPENDENCY_SERVICES".Trim()
+    if (!(Test-ServiceConfigValue 'STREAMIO_DEPENDENCY_SERVICES' $names)) {
+        throw 'Invalid STREAMIO_DEPENDENCY_SERVICES in service-config.cmd. Use service names separated by one space.'
+    }
+    $names.Split(' ', [StringSplitOptions]::RemoveEmptyEntries)
+}
+
+function Test-DependencyServices {
+    try {
+        foreach ($item in @(Get-DependencyServiceNames)) {
+            $state = Get-ServiceState $item
+            New-Check 'dependency-service' $(if ($state -eq 'Running') { 'ok' } else { 'fail' }) "$item is $state"
+        }
+    } catch { New-Check 'dependency-service' 'fail' $_.Exception.Message }
+}
+
+function Test-SharedSecret {
+    # Only meaningful when both roles are configured on this host.
+    try {
+        $secrets = @(foreach ($item in 'gateway','manager') {
+            Get-EnvValue (Read-EnvDocument "$env:STREAMIO_DATA\$item\service.env") 'VDI_SECRET'
+        })
+    } catch { return }
+    if ($secrets.Count -ne 2 -or !$secrets[0] -or !$secrets[1]) { return }
+    if ([string]::Equals($secrets[0], $secrets[1], [StringComparison]::Ordinal)) {
+        New-Check 'vdi-secret' 'ok' 'Gateway and manager use the same VDI_SECRET'
+    } else { New-Check 'vdi-secret' 'fail' 'Gateway and manager have different VDI_SECRET settings' }
+}
+
+function Test-RoleFiles {
+    $files = @($exe)
+    if ($role -eq 'manager') { $files += $env:BACKEND_PATH }
+    $missing = @($files | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf) })
+    if ($missing.Count) { New-Check 'files' 'fail' "Missing $($missing -join ', ')" }
+    else { New-Check 'files' 'ok' ($files -join ', ') }
+}
+
+function Test-RoleRuntime {
+    if ($role -ne 'manager') { return }
+    # Same lookup as session-manager/src/windows_process.rs.
+    $gst = $env:GSTREAMER_1_0_ROOT_MSVC_X86_64
+    if (!$gst) { $gst = 'C:\gstreamer\1.0\msvc_x86_64' }
+    if (Test-Path -LiteralPath "$root\lib\gstreamer-1.0" -PathType Container) {
+        New-Check 'runtime' 'ok' 'Bundled GStreamer runtime'
+    } elseif (Test-Path -LiteralPath "$gst\bin\gstreamer-1.0-0.dll" -PathType Leaf) {
+        New-Check 'runtime' 'ok' "GStreamer runtime in $gst"
+    } else { New-Check 'runtime' 'fail' "Missing GStreamer runtime in $root\lib\gstreamer-1.0 and $gst" }
+}
+
+function Test-RoleConfiguration {
+    if (!(Test-Path -LiteralPath $config -PathType Leaf)) {
+        return New-Check 'config' 'fail' "Missing $config. Run service-control.cmd init $role."
+    }
+    try {
+        $result = Invoke-ConfigCheck $exe $config
+        New-Check 'config' $(if ($result.ExitCode) { 'fail' } else { 'ok' }) "$config - $($result.Message)"
+    } catch { New-Check 'config' 'fail' $_.Exception.Message }
+}
+
+function Test-TcpEndpoint([string]$HostName, [int]$Port) {
+    try { $addresses = [Net.Dns]::GetHostAddresses($HostName) } catch { return $false }
+    foreach ($address in $addresses) {
+        $client = [Net.Sockets.TcpClient]::new($address.AddressFamily)
+        try { if ($client.ConnectAsync($address, $Port).Wait(3000)) { return $true } }
+        catch { continue }
+        finally { $client.Dispose() }
+    }
+    $false
+}
+
+function Test-RoleDependencies {
+    # Assign the single row directly. PowerShell flattens it when it is the output of an if block.
+    $targets = , @('GATEWAY_URL','Gateway',80,'warn')
+    if ($role -eq 'gateway') {
+        $targets = @('DATABASE_URL','PostgreSQL',5432,'fail'), @('REDIS_URL','Redis',6379,'fail'), @('OIDC_ISSUER_URL','OIDC issuer',443,'warn')
+    }
+    # A missing or unreadable file is already reported by the config check.
+    try { $document = Read-EnvDocument $config } catch { return }
+    foreach ($target in $targets) {
+        $key, $label, $defaultPort, $severity = $target
+        $value = Get-EnvValue $document $key
+        if (!$value) { continue }
+        $uri = $null
+        # The PostgreSQL client also accepts the server in the query string. Do not guess in that case.
+        if (![Uri]::TryCreate($value, [UriKind]::Absolute, [ref]$uri) -or !$uri.DnsSafeHost -or
+            $uri.Query -match '[?&](host|hostaddr|port)=') {
+            New-Check 'dependency' 'warn' "$label was not checked. No single host in $key"
+            continue
+        }
+        $number = if ($uri.Port -gt 0) { $uri.Port } else { $defaultPort }
+        $server = $uri.DnsSafeHost
+        $address = $null
+        # .NET Framework expands IPv6 addresses. Show the short form.
+        if ($server.Contains(':') -and [Net.IPAddress]::TryParse($server, [ref]$address)) { $server = "$address" }
+        $shown = if ($address) { "[$server]:$number" } else { "${server}:$number" }
+        if (Test-TcpEndpoint $server $number) { New-Check 'dependency' 'ok' "$label $shown is reachable" }
+        else { New-Check 'dependency' $severity "$label $shown is not reachable ($key)" }
+    }
+}
+
+function Test-RoleFirewall {
+    $rules = if ($role -eq 'gateway') { @('Streamio Gateway TCP') } else { 'Streamio Session Manager TCP','Streamio Managed Desktops TCP' }
+    $hint = if ($role -eq 'gateway') { 'add-firewall-rule.cmd' } else { 'add-firewall-rule.cmd manager <gateway-ip>' }
+    try {
+        $missing = @(foreach ($rule in $rules) {
+            & "$system\netsh.exe" advfirewall firewall show rule "name=$rule" | Out-Null
+            if ($LASTEXITCODE) { $rule }
+        })
+        if ($missing.Count) { New-Check 'firewall' 'warn' "No rule $($missing -join ', '). For remote clients run $hint" }
+        else { New-Check 'firewall' 'ok' ($rules -join ', ') }
+    } catch { New-Check 'firewall' 'warn' $_.Exception.Message }
+}
+
+function Test-RoleService {
+    try {
+        $state = Get-RoleStatus
+        New-Check 'service' $(if ($state -eq 'Running') { 'ok' } else { 'fail' }) "$name is $state"
+    } catch { New-Check 'service' 'fail' $_.Exception.Message; return }
+    if ($state -eq 'Missing') { return }
+    try {
+        Assert-OwnedService
+        Assert-InstalledSettings
+        New-Check 'settings' 'ok' 'Installed settings match service-config.cmd'
+    } catch { New-Check 'settings' 'fail' $_.Exception.Message }
+    if ($state -ne 'Running') { return }
+    $url = "http://127.0.0.1:$port$healthPath"
+    try { $healthy = Test-LocalEndpoint } catch { $healthy = $false }
+    if ($healthy) { New-Check 'health' 'ok' "$url HTTP $expectedStatus" }
+    else { New-Check 'health' 'fail' "$url did not return HTTP $expectedStatus" }
+}
+
+function Get-ReadinessReport($Roles) {
+    $settings = [ordered]@{}
+    foreach ($key in Get-ServiceConfigKeys) { $settings[$key] = "$([Environment]::GetEnvironmentVariable($key))" }
+    $shared = @(Test-InstallPath; Test-NssmFile; Test-DependencyServices; Test-SharedSecret)
+    $entries = @(foreach ($item in $Roles) {
+        Set-RoleContext $item
+        $checks = @(Test-RoleFiles; Test-RoleRuntime; Test-RoleConfiguration; Test-RoleDependencies; Test-RoleService; Test-RoleFirewall)
+        $status = try { Get-RoleStatus } catch { 'Unknown' }
+        [ordered]@{ role = $item; service = $name; status = $status; port = $port; config = $config; logs = $logs; checks = $checks }
+    })
+    [ordered]@{ version = 1; root = $root; settings = $settings; checks = $shared; roles = $entries }
+}
+
+function ConvertTo-AsciiJson($Value) {
+    # The code page of redirected output varies, so escape everything outside ASCII.
+    $text = ConvertTo-Json -InputObject $Value -Compress -Depth 6
+    [regex]::Replace($text, '[^\x00-\x7F]', { param($match) '\u{0:x4}' -f [int][char]$match.Value })
+}
+
+function Start-DependencyServices {
+    # Start only what the administrator listed. Never change a startup type.
+    foreach ($item in @(Get-DependencyServiceNames)) {
+        $state = Get-ServiceState $item
+        if ($state -eq 'Running') { continue }
+        if ($state -in 'Missing','Disabled') {
+            throw "Dependency service $item is $state. Install or enable it, or correct STREAMIO_DEPENDENCY_SERVICES."
+        }
+        Write-Host "Starting $item"
+        if ($state -eq 'Stopped') {
+            & "$system\sc.exe" start $item | Out-Null
+            if ($LASTEXITCODE) { throw "Could not start dependency service $item (exit code $LASTEXITCODE)." }
+        }
+        for ($i = 0; $i -lt 30 -and (Get-ServiceState $item) -ne 'Running'; $i++) { Start-Sleep -Seconds 1 }
+        if ((Get-ServiceState $item) -ne 'Running') { throw "Dependency service $item did not reach Running in 30 seconds." }
+    }
+}
+
+function Sync-RoleService {
+    $state = Get-RoleStatus
+    if ($state -in 'Missing','Stopped') { Assert-PortFree $port }
+    if ($state -eq 'Missing') { Install-RoleService; Start-RoleService; return }
+    Assert-OwnedService
+    $drift = $false
+    try { Assert-InstalledSettings } catch { $drift = $true }
+    if ($drift) { Install-RoleService; Start-RoleService; return }
+    if ($state -eq 'Running') {
+        try { Confirm-RoleHealth; Write-Host "$name already running"; return }
+        catch { Write-Host "$name is running but not healthy. Restarting once." }
+    }
+    if ((Get-RoleStatus) -ne 'Stopped') { Invoke-Nssm stop $name }
+    Start-RoleService
+}
+
 try {
     Set-Location -LiteralPath $root
     $role = 'gateway'
@@ -310,6 +571,70 @@ try {
         if ($action -notin 'status','logs','start','stop','restart','init','check') {
             throw 'Usage: service-control.cmd status|logs|start|stop|restart|init|check [gateway|manager]'
         }
+    }
+    if ($action -in 'up','elevate') {
+        $check = $params.Count -and $params[0] -eq 'check'
+        if ($check) { $params = @($params | Select-Object -Skip 1) }
+        $json = $check -and $params.Count -and $params[0] -eq 'json'
+        if ($json) { $params = @($params | Select-Object -Skip 1) }
+        # Reject bad arguments before elevation or any change.
+        $roles = @(Get-RequestedRoles $params)
+        if ($action -eq 'elevate') {
+            # Pass only these fixed words to the elevated process.
+            $tokens = @()
+            if ($check) { $tokens += 'check' }
+            if ($json) { $tokens += 'json' }
+            $tokens += $roles
+            $line = '/d /c ""{0}" {1}"' -f (Join-Path $root 'start-streamio.cmd'), ($tokens -join ' ')
+            $child = Start-Process -FilePath "$system\cmd.exe" -ArgumentList $line -Verb RunAs -PassThru
+            $child.WaitForExit()
+            exit $child.ExitCode
+        }
+        Assert-Administrator
+        if ($check) {
+            $report = Get-ReadinessReport $roles
+            $failed = 0
+            foreach ($scope in @(@{ role = 'host'; checks = $report.checks }) + $report.roles) {
+                foreach ($entry in $scope.checks) {
+                    Write-Host "[$($entry.State)] $($scope.role) $($entry.Id) - $($entry.Text)"
+                    if ($entry.State -eq 'fail') { $failed++ }
+                }
+            }
+            if ($json) { [Console]::Out.WriteLine('STREAMIO-REPORT ' + (ConvertTo-AsciiJson $report)) }
+            exit [int]($failed -gt 0)
+        }
+        & "$root\get-nssm.ps1"
+        $pending = @()
+        foreach ($item in $roles) {
+            Set-RoleContext $item
+            foreach ($entry in @(Test-InstallPath; Test-RoleFiles; Test-RoleRuntime)) {
+                if ($entry.State -eq 'fail') { throw $entry.Text }
+            }
+            if (!(Test-Path -LiteralPath $config -PathType Leaf)) { Initialize-Role; $pending += $config; continue }
+            try { Confirm-Configuration } catch { Write-Host $_.Exception.Message; $pending += $config }
+        }
+        if ($pending.Count) {
+            Write-Host '[ACTION REQUIRED] Edit these files (streamio-ui.cmd or an elevated editor), then run start-streamio.cmd again:'
+            $pending | ForEach-Object { Write-Host "  $_" }
+            exit 2
+        }
+        Start-DependencyServices
+        foreach ($item in $roles) {
+            Set-RoleContext $item
+            foreach ($entry in @(Test-RoleDependencies)) {
+                if ($entry.State -eq 'fail') { throw $entry.Text }
+                if ($entry.State -eq 'warn') { Write-Host "[warn] $($entry.Text)" }
+            }
+            try { Sync-RoleService } catch { Show-RoleLogs 20; throw }
+        }
+        foreach ($item in $roles) {
+            Set-RoleContext $item
+            Write-Host "$name - $(Get-RoleStatus) - TCP $port - $logs"
+            $entry = Test-RoleFirewall
+            Write-Host "[$($entry.State)] firewall - $($entry.Text)"
+        }
+        Write-Host 'A running service keeps its old settings after service.env changes. Apply them with service-control.cmd restart gateway|manager.'
+        exit 0
     }
     if ($params.Count -and $params[0] -in 'gateway','manager','local') {
         $role = $params[0].ToLowerInvariant()
@@ -329,37 +654,11 @@ try {
     }
     if ($action -ne 'console' -and $params.Count) { throw 'Choose gateway or manager.' }
     if ($action -eq 'unfirewall') { Update-Firewall $role '' '' $true; exit 0 }
-    if ($role -eq 'manager') {
-        $name = 'StreamioSessionManager'
-        $display = 'Streamio Session Manager'
-        $exe = Join-Path $root 'streamio-session-manager.exe'
-        $port = Confirm-Port $env:SESSION_MANAGER_PORT
-        $env:BACKEND_PATH = Join-Path $root 'streamio.exe'
-        $healthPath = '/api/sessions'
-        $expectedStatus = 401
-    } elseif ($role -eq 'gateway') {
-        $name = 'StreamioGateway'
-        $display = 'Streamio Gateway'
-        $exe = Join-Path $root 'streamio-gateway.exe'
-        $port = Confirm-Port $env:GATEWAY_PORT
-        $healthPath = '/healthz'
-        $expectedStatus = 200
-    } else {
-        if ($action -ne 'console') { throw 'Local desktop mode is console-only.' }
-        $exe = Join-Path $root 'streamio.exe'
-        $port = Confirm-Port $env:STREAMIO_LOCAL_PORT
-    }
-    $data = Join-Path $env:STREAMIO_DATA $role
-    $config = Join-Path $data 'service.env'
-    $logs = Join-Path $data 'logs'
-    $env:STREAMIO_CONFIG_FILE = $config
+    Set-RoleContext $role
     if ($action -eq 'init') { Assert-Administrator; Initialize-Role; exit 0 }
     if ($action -eq 'status') { Write-Host "$name - $(Get-RoleStatus) - TCP $port - $logs"; exit 0 }
     if ($action -eq 'logs') {
-        foreach ($log in 'service-stderr.log','service-stdout.log') {
-            Write-Host "$logs\$log"
-            if (Test-Path -LiteralPath "$logs\$log") { Get-Content -LiteralPath "$logs\$log" -Tail 60 }
-        }
+        Show-RoleLogs
         exit 0
     }
     if ($action -eq 'console') {

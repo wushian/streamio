@@ -25,6 +25,7 @@ foreach ($file in 'README.md','LICENSE','COPYING') {
 $deploy = @(
     'install-service.cmd', 'uninstall-service.cmd', 'service-config.cmd', 'service-control.cmd',
     'run-console.cmd', 'add-firewall-rule.cmd', 'remove-firewall-rule.cmd',
+    'start-streamio.cmd', 'streamio-config.ps1', 'streamio-ui.cmd', 'streamio-ui.ps1',
     'streamio-service.ps1', 'get-nssm.cmd', 'get-nssm.ps1', 'gateway.env.example', 'manager.env.example'
 )
 foreach ($file in $deploy) {
@@ -93,6 +94,7 @@ try {
     }
 } finally { $env:PATH = $oldPath }
 & "$PSScriptRoot/test-windows-deploy.ps1" -Directory $check -Version $Version
+& "$PSScriptRoot/test-windows-config.ps1" -Directory $check
 
 $destination = Join-Path $OutputDir $name
 Copy-Item -LiteralPath $archive -Destination $destination -Force

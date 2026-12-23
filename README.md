@@ -49,6 +49,34 @@ Linux x86-64 and macOS arm64 tarballs contain the standalone streaming backend. 
 
 Use the Windows ZIP containing `nssm.exe` and the deployment scripts (added after v0.1.0). Verify its checksum, then extract the entire archive to a dedicated administrator-owned directory such as `%ProgramFiles%\Streamio`. Standard users need read and execute access to the runtime. Only administrators and SYSTEM should be able to change the installation. Keep the NSSM executable, scripts, executables and `lib` together. The included NSSM 2.24 win64 works offline. `get-nssm.cmd` verifies the existing binary or downloads the pinned official archive if the binary is absent.
 
+#### Setup entry points
+
+Two entry points check, install and start the services. Both read and write the same `service-config.cmd` and `%ProgramData%\Streamio\<role>\service.env`, so you can switch between them at any time.
+
+- `streamio-ui.cmd` opens a setup window. It asks for elevation and needs a Windows desktop. Use the command line on Server Core.
+- `start-streamio.cmd` does the same work on the command line. It asks for elevation when started interactively.
+
+```bat
+start-streamio.cmd
+start-streamio.cmd gateway
+start-streamio.cmd check
+start-streamio.cmd check json
+```
+
+Without a role, `start-streamio.cmd` handles the roles in `STREAMIO_ROLES` from `service-config.cmd`. On a split deployment, set that value or pass `gateway` or `manager`. The first run creates any missing `service.env` and stops so that you can fill it in. Run it again to install and start the services. Healthy services are left alone, so repeating it is safe. `check` changes nothing, and `check json` also prints a `STREAMIO-REPORT` line for automation. With `STREAMIO_NO_PAUSE=1` the script never pauses or asks for elevation, so start it from an elevated process.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The services are running, or every check passed |
+| 1 | An error occurred, or a check failed |
+| 2 | Settings need to be filled in or corrected before the next run |
+
+The entry points do not install PostgreSQL or Redis. To start existing local services first, list their Windows service names in `STREAMIO_DEPENDENCY_SERVICES`, separated by one space. Startup types are never changed. `start-streamio.cmd` never opens the firewall. Use the Firewall tab or `add-firewall-rule.cmd`. A running service keeps its old settings until you restart it after editing `service.env`.
+
+The setup window validates `service.env` with the installed program before replacing it, and keeps comments, untouched lines and access permissions. Unfinished settings can be saved only while the service is not installed. In `service-config.cmd` it accepts only known settings with a restricted set of values.
+
+#### Individual steps
+
 Run the following in an elevated Command Prompt in the extracted folder. Use only the relevant role on each host. The default role is `gateway`. Install the manager on the host with the interactive Windows logons.
 
 ```bat
